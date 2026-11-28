@@ -3,6 +3,7 @@
 .env
 .env.*
 bin/
+docs/
 icloud-mcp
 *.md
 *.out
