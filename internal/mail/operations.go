@@ -25,7 +25,7 @@ type Mailbox struct {
 	NumUnseen   *uint32  `json:"num_unseen,omitempty"`
 }
 
-// SearchRequest specifies filters for SearchMessages.
+// SearchRequest specifies filters, cursor pagination, and payload mode for SearchMessages/SearchMessagesPage.
 type SearchRequest struct {
 	Mailbox         string `json:"mailbox,omitempty"`
 	Query           string `json:"query,omitempty"`
@@ -34,26 +34,41 @@ type SearchRequest struct {
 	Subject         string `json:"subject,omitempty"`
 	Since           string `json:"since,omitempty"`
 	Before          string `json:"before,omitempty"`
+	BeforeUID       uint32 `json:"before_uid,omitempty"`
+	SinceUID        uint32 `json:"since_uid,omitempty"`
 	UnreadOnly      bool   `json:"unread_only,omitempty"`
 	FlaggedOnly     bool   `json:"flagged_only,omitempty"`
 	NewslettersOnly bool   `json:"newsletters_only,omitempty"`
+	Mode            string `json:"mode,omitempty"` // "full" (default), "lite", or "uids_only"
 	Limit           int    `json:"limit,omitempty"`
+}
+
+// SearchResult is the paginated response returned by SearchMessagesPage.
+type SearchResult struct {
+	Mailbox       string           `json:"mailbox"`
+	Mode          string           `json:"mode"`
+	Count         int              `json:"count"`
+	TotalMatched  int              `json:"total_matched"`
+	HasMore       bool             `json:"has_more"`
+	NextBeforeUID uint32           `json:"next_before_uid,omitempty"`
+	Messages      []MessageSummary `json:"messages,omitempty"`
+	UIDs          []uint32         `json:"uids,omitempty"`
 }
 
 // MessageSummary is a lightweight message metadata record returned by SearchMessages.
 type MessageSummary struct {
 	UID                    uint32   `json:"uid"`
-	Mailbox                string   `json:"mailbox"`
-	From                   string   `json:"from"`
+	Mailbox                string   `json:"mailbox,omitempty"`
+	From                   string   `json:"from,omitempty"`
 	To                     []string `json:"to,omitempty"`
-	Subject                string   `json:"subject"`
-	Date                   string   `json:"date"`
-	SizeBytes              int64    `json:"size_bytes"`
+	Subject                string   `json:"subject,omitempty"`
+	Date                   string   `json:"date,omitempty"`
+	SizeBytes              int64    `json:"size_bytes,omitempty"`
 	Flags                  []string `json:"flags,omitempty"`
-	Unread                 bool     `json:"unread"`
-	Flagged                bool     `json:"flagged"`
-	IsNewsletter           bool     `json:"is_newsletter"`
-	HasOneClickUnsubscribe bool     `json:"has_one_click_unsubscribe"`
+	Unread                 bool     `json:"unread,omitempty"`
+	Flagged                bool     `json:"flagged,omitempty"`
+	IsNewsletter           bool     `json:"is_newsletter,omitempty"`
+	HasOneClickUnsubscribe bool     `json:"has_one_click_unsubscribe,omitempty"`
 	ListID                 string   `json:"list_id,omitempty"`
 }
 
@@ -148,11 +163,27 @@ type MoveMessageRequest struct {
 	DestinationMailbox string   `json:"destination_mailbox"`
 }
 
-// DeleteMessageRequest specifies arguments for DeleteMessage.
+// DeleteMessageRequest specifies arguments for DeleteMessage / DeleteMessageWithResult.
 type DeleteMessageRequest struct {
-	Mailbox   string   `json:"mailbox,omitempty"`
-	UIDs      []uint32 `json:"uids"`
-	Permanent bool     `json:"permanent,omitempty"`
+	Mailbox      string   `json:"mailbox,omitempty"`
+	UIDs         []uint32 `json:"uids"`
+	Permanent    bool     `json:"permanent,omitempty"`
+	DryRun       bool     `json:"dry_run,omitempty"`
+	ExpectedFrom string   `json:"expected_from,omitempty"`
+}
+
+// DeleteResult reports exact per-UID outcomes for a UID-based delete call.
+type DeleteResult struct {
+	Mailbox      string        `json:"mailbox"`
+	Destination  string        `json:"destination,omitempty"`
+	Permanent    bool          `json:"permanent,omitempty"`
+	DryRun       bool          `json:"dry_run,omitempty"`
+	Requested    int           `json:"requested"`
+	DeletedCount int           `json:"deleted_count"`
+	DeletedUIDs  []uint32      `json:"deleted_uids,omitempty"`
+	MissingUIDs  []uint32      `json:"missing_uids,omitempty"`
+	SkippedUIDs  []uint32      `json:"skipped_uids,omitempty"`
+	Senders      []SenderCount `json:"senders,omitempty"`
 }
 
 // ListMailboxes returns all IMAP mailboxes with special-use roles and optional message/unseen counts.
@@ -208,14 +239,41 @@ func (s *Service) ListMailboxes(ctx context.Context, includeCounts bool) ([]Mail
 	return result, nil
 }
 
-// SearchMessages searches messages via IMAP UID SEARCH, sorts descending by UID, slices to limit,
-// and fetches envelopes, flags, sizes, and newsletter headers via BODY.PEEK.
+// SearchMessages returns the messages slice from SearchMessagesPage.
 func (s *Service) SearchMessages(ctx context.Context, req SearchRequest) ([]MessageSummary, error) {
+	page, err := s.SearchMessagesPage(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if page.Messages == nil {
+		return []MessageSummary{}, nil
+	}
+	return page.Messages, nil
+}
+
+// SearchMessagesPage searches messages via IMAP UID SEARCH, sorts descending by UID,
+// applies before_uid/since_uid cursor boundaries, and returns exact total_matched, has_more,
+// next_before_uid, and either full summaries, lite summaries, or UIDs only.
+func (s *Service) SearchMessagesPage(ctx context.Context, req SearchRequest) (*SearchResult, error) {
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if mode == "" {
+		mode = "full"
+	}
+	switch mode {
+	case "full", "lite", "uids_only":
+	default:
+		return nil, fmt.Errorf("invalid search mode %q: must be full, lite, or uids_only", req.Mode)
+	}
+
+	maxLimit := 100
+	if mode == "uids_only" {
+		maxLimit = 500
+	}
 	limit := req.Limit
 	if limit <= 0 {
 		limit = 25
-	} else if limit > 100 {
-		limit = 100
+	} else if limit > maxLimit {
+		limit = maxLimit
 	}
 
 	criteria, err := buildSearchCriteria(req)
@@ -223,7 +281,7 @@ func (s *Service) SearchMessages(ctx context.Context, req SearchRequest) ([]Mess
 		return nil, err
 	}
 
-	summaries := []MessageSummary{}
+	var result *SearchResult
 	err = s.withIMAP(ctx, func(c *imapclient.Client) error {
 		mailbox, err := resolveMailbox(c, req.Mailbox)
 		if err != nil {
@@ -238,52 +296,140 @@ func (s *Service) SearchMessages(ctx context.Context, req SearchRequest) ([]Mess
 			return fmt.Errorf("UID SEARCH in %q: %w", mailbox, err)
 		}
 
-		uids := searchData.AllUIDs()
-		if len(uids) == 0 {
+		rawUIDs := searchData.AllUIDs()
+		filtered := make([]imap.UID, 0, len(rawUIDs))
+		for _, uid := range rawUIDs {
+			u := uint32(uid)
+			if req.BeforeUID > 0 && u >= req.BeforeUID {
+				continue
+			}
+			if req.SinceUID > 0 && u <= req.SinceUID {
+				continue
+			}
+			filtered = append(filtered, uid)
+		}
+
+		// Sort newest (highest UID) first so cursor pagination by UID is strictly deterministic.
+		sort.Slice(filtered, func(i, j int) bool {
+			return filtered[i] > filtered[j]
+		})
+
+		totalMatched := len(filtered)
+		hasMore := totalMatched > limit
+		pageUIDs := filtered
+		if hasMore {
+			pageUIDs = filtered[:limit]
+		}
+
+		var nextBeforeUID uint32
+		if hasMore && len(pageUIDs) > 0 {
+			nextBeforeUID = uint32(pageUIDs[len(pageUIDs)-1])
+		}
+
+		res := &SearchResult{
+			Mailbox:       mailbox,
+			Mode:          mode,
+			Count:         len(pageUIDs),
+			TotalMatched:  totalMatched,
+			HasMore:       hasMore,
+			NextBeforeUID: nextBeforeUID,
+		}
+
+		if len(pageUIDs) == 0 {
+			if mode == "uids_only" {
+				res.UIDs = []uint32{}
+			} else {
+				res.Messages = []MessageSummary{}
+			}
+			result = res
 			return nil
 		}
 
-		// Sort newest (highest UID) first, then slice to limit.
-		sort.Slice(uids, func(i, j int) bool {
-			return uids[i] > uids[j]
-		})
-		if len(uids) > limit {
-			uids = uids[:limit]
+		if mode == "uids_only" {
+			outUIDs := make([]uint32, len(pageUIDs))
+			for i, u := range pageUIDs {
+				outUIDs[i] = uint32(u)
+			}
+			res.UIDs = outUIDs
+			result = res
+			return nil
 		}
 
-		headerSection := &imap.FetchItemBodySection{
-			Specifier:    imap.PartSpecifierHeader,
-			HeaderFields: []string{"LIST-UNSUBSCRIBE", "LIST-UNSUBSCRIBE-POST", "LIST-ID"},
-			Peek:         true,
-		}
-
-		uidSet := imap.UIDSetNum(uids...)
-		fetched, err := c.Fetch(uidSet, &imap.FetchOptions{
+		var headerSection *imap.FetchItemBodySection
+		fetchOpts := &imap.FetchOptions{
 			UID:          true,
 			Flags:        true,
 			InternalDate: true,
-			RFC822Size:   true,
 			Envelope:     true,
-			BodySection:  []*imap.FetchItemBodySection{headerSection},
-		}).Collect()
+		}
+		if mode == "full" {
+			headerSection = &imap.FetchItemBodySection{
+				Specifier:    imap.PartSpecifierHeader,
+				HeaderFields: []string{"LIST-UNSUBSCRIBE", "LIST-UNSUBSCRIBE-POST", "LIST-ID"},
+				Peek:         true,
+			}
+			fetchOpts.RFC822Size = true
+			fetchOpts.BodySection = []*imap.FetchItemBodySection{headerSection}
+		}
+
+		uidSet := imap.UIDSetNum(pageUIDs...)
+		fetched, err := c.Fetch(uidSet, fetchOpts).Collect()
 		if err != nil {
 			return fmt.Errorf("FETCH summaries in %q: %w", mailbox, err)
 		}
 
-		summaries = make([]MessageSummary, 0, len(fetched))
+		summaries := make([]MessageSummary, 0, len(fetched))
 		for _, msg := range fetched {
-			summaries = append(summaries, buildMessageSummary(mailbox, msg, headerSection))
+			if mode == "lite" {
+				summaries = append(summaries, buildLiteMessageSummary(msg))
+			} else {
+				summaries = append(summaries, buildMessageSummary(mailbox, msg, headerSection))
+			}
 		}
 
 		sort.Slice(summaries, func(i, j int) bool {
 			return summaries[i].UID > summaries[j].UID
 		})
+		res.Messages = summaries
+		res.Count = len(summaries)
+		result = res
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	return summaries, nil
+	return result, nil
+}
+
+func buildLiteMessageSummary(msg *imapclient.FetchMessageBuffer) MessageSummary {
+	seen := false
+	flagged := false
+	for _, f := range msg.Flags {
+		if f == imap.FlagSeen {
+			seen = true
+		}
+		if f == imap.FlagFlagged {
+			flagged = true
+		}
+	}
+	summary := MessageSummary{
+		UID:     uint32(msg.UID),
+		Unread:  !seen,
+		Flagged: flagged,
+	}
+	if msg.Envelope != nil {
+		summary.Subject = msg.Envelope.Subject
+		if len(msg.Envelope.From) > 0 {
+			summary.From = formatIMAPAddresses(msg.Envelope.From)
+		}
+		if !msg.Envelope.Date.IsZero() {
+			summary.Date = msg.Envelope.Date.UTC().Format(time.RFC3339)
+		}
+	}
+	if summary.Date == "" && !msg.InternalDate.IsZero() {
+		summary.Date = msg.InternalDate.UTC().Format(time.RFC3339)
+	}
+	return summary
 }
 
 func buildSearchCriteria(req SearchRequest) (*imap.SearchCriteria, error) {
@@ -794,49 +940,132 @@ func expungeUIDs(c *imapclient.Client, uidSet imap.UIDSet) error {
 	return nil
 }
 
-// DeleteMessage moves messages to Trash unless Permanent is true, in which case they are
-// marked \Deleted and expunged.
+// DeleteMessage deletes the specified UIDs (moving to Trash unless Permanent is true).
 func (s *Service) DeleteMessage(ctx context.Context, req DeleteMessageRequest) error {
-	if s.cfg.ReadOnly {
-		return ErrReadOnly
+	_, err := s.DeleteMessageWithResult(ctx, req)
+	return err
+}
+
+// DeleteMessageWithResult verifies requested UIDs, enforces optional ExpectedFrom sender scope,
+// supports DryRun previews (allowed in read-only mode), and returns exact per-UID outcomes.
+func (s *Service) DeleteMessageWithResult(ctx context.Context, req DeleteMessageRequest) (*DeleteResult, error) {
+	if !req.DryRun && s.cfg.ReadOnly {
+		return nil, ErrReadOnly
 	}
 	if len(req.UIDs) == 0 {
-		return fmt.Errorf("at least one UID is required")
+		return nil, fmt.Errorf("at least one UID is required")
 	}
 
-	uidSet := toUIDSet(req.UIDs)
-	return s.withIMAP(ctx, func(c *imapclient.Client) error {
+	uniqueUIDs := dedupeUIDs(req.UIDs)
+	expectedFrom := strings.ToLower(strings.TrimSpace(req.ExpectedFrom))
+
+	var result *DeleteResult
+	err := s.withIMAP(ctx, func(c *imapclient.Client) error {
 		mailbox, err := resolveMailbox(c, req.Mailbox)
 		if err != nil {
 			return err
 		}
 
+		var destMailbox string
 		if !req.Permanent {
 			trashMailbox, err := resolveMailbox(c, "trash")
 			if err != nil {
 				return err
 			}
-			if strings.EqualFold(mailbox, trashMailbox) {
-				return nil
-			}
-			if _, err := c.Select(mailbox, nil).Wait(); err != nil {
-				return fmt.Errorf("select mailbox %q: %w", mailbox, err)
-			}
-			return moveUIDs(c, uidSet, trashMailbox)
+			destMailbox = trashMailbox
 		}
 
-		if _, err := c.Select(mailbox, nil).Wait(); err != nil {
+		selectOpts := (*imap.SelectOptions)(nil)
+		if req.DryRun {
+			selectOpts = &imap.SelectOptions{ReadOnly: true}
+		}
+		if _, err := c.Select(mailbox, selectOpts).Wait(); err != nil {
 			return fmt.Errorf("select mailbox %q: %w", mailbox, err)
 		}
-		if err := c.Store(uidSet, &imap.StoreFlags{
-			Op:     imap.StoreFlagsAdd,
-			Silent: true,
-			Flags:  []imap.Flag{imap.FlagDeleted},
-		}, nil).Close(); err != nil {
-			return fmt.Errorf("mark messages deleted in %q: %w", mailbox, err)
+
+		envelopes, err := fetchEnvelopesChunked(c, uniqueUIDs)
+		if err != nil {
+			return fmt.Errorf("inspect UIDs in %q: %w", mailbox, err)
 		}
-		return expungeUIDs(c, uidSet)
+
+		toDelete := make([]uint32, 0, len(uniqueUIDs))
+		missing := []uint32{}
+		skipped := []uint32{}
+		senderCounts := make(map[string]int)
+
+		for _, u := range uniqueUIDs {
+			env, ok := envelopes[u]
+			if !ok {
+				missing = append(missing, u)
+				continue
+			}
+			fromStr := envelopeFrom(env)
+			if expectedFrom != "" && !strings.Contains(strings.ToLower(fromStr), expectedFrom) {
+				skipped = append(skipped, u)
+				continue
+			}
+			toDelete = append(toDelete, u)
+			if fromStr != "" {
+				senderCounts[fromStr]++
+			}
+		}
+
+		res := &DeleteResult{
+			Mailbox:     mailbox,
+			Destination: destMailbox,
+			Permanent:   req.Permanent,
+			DryRun:      req.DryRun,
+			Requested:   len(uniqueUIDs),
+			MissingUIDs: missing,
+			SkippedUIDs: skipped,
+		}
+
+		if req.DryRun {
+			res.DeletedUIDs = toDelete
+			res.DeletedCount = len(toDelete)
+			res.Senders = topSenderCounts(senderCounts, 25)
+			result = res
+			return nil
+		}
+
+		if len(toDelete) == 0 {
+			result = res
+			return nil
+		}
+
+		if !req.Permanent {
+			if !strings.EqualFold(mailbox, destMailbox) {
+				for _, chunk := range chunkUIDs(toDelete, imapBatchSize) {
+					if err := moveUIDs(c, toUIDSet(chunk), destMailbox); err != nil {
+						return err
+					}
+				}
+			}
+		} else {
+			for _, chunk := range chunkUIDs(toDelete, imapBatchSize) {
+				uidSet := toUIDSet(chunk)
+				if err := c.Store(uidSet, &imap.StoreFlags{
+					Op:     imap.StoreFlagsAdd,
+					Silent: true,
+					Flags:  []imap.Flag{imap.FlagDeleted},
+				}, nil).Close(); err != nil {
+					return fmt.Errorf("mark messages deleted in %q: %w", mailbox, err)
+				}
+				if err := expungeUIDs(c, uidSet); err != nil {
+					return err
+				}
+			}
+		}
+
+		res.DeletedUIDs = toDelete
+		res.DeletedCount = len(toDelete)
+		result = res
+		return nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 // Unsubscribe executes the 3-tier newsletter unsubscribe workflow (RFC 8058 One-Click POST,

@@ -165,7 +165,7 @@ func withOpTimeout(ctx context.Context, cfg config.Config) (context.Context, con
 }
 
 func jsonResultWithSize(v any) (*mcp.CallToolResult, int, error) {
-	data, err := json.MarshalIndent(v, "", "  ")
+	data, err := json.Marshal(v)
 	if err != nil {
 		return nil, 0, fmt.Errorf("marshal tool result: %w", err)
 	}
