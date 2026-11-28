@@ -1,0 +1,16 @@
+# Local environment secrets (NEVER commit)
+.env
+.env.*
+!.env.example
+
+# Compiled binaries and coverage
+bin/
+/icloud-mcp
+*.exe
+*.out
+coverage.txt
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
