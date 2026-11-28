@@ -41,13 +41,13 @@ func main() {
 		return
 	}
 
-	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
-
 	cfg, err := config.Load()
 	if err != nil {
-		logger.Error("failed to load configuration", "error", err)
+		slog.New(slog.NewTextHandler(os.Stderr, nil)).Error("failed to load configuration", "error", err)
 		os.Exit(1)
 	}
+
+	logger := newLogger(os.Stderr, cfg.LogLevel, cfg.LogFormat)
 
 	mailSvc := mail.NewService(cfg)
 	calSvc := calendar.NewService(cfg)
@@ -90,6 +90,8 @@ func main() {
 			"version", mcpserver.ServerVersion,
 			"auth_enabled", cfg.AuthToken != "",
 			"stateless", cfg.Stateless,
+			"log_level", cfg.LogLevel,
+			"log_format", cfg.LogFormat,
 			"read_only", cfg.ReadOnly,
 			"disable_send", cfg.DisableSend,
 		)
@@ -114,6 +116,25 @@ func main() {
 			os.Exit(1)
 		}
 	}
+}
+
+func newLogger(w io.Writer, levelStr, format string) *slog.Logger {
+	var level slog.Level
+	switch levelStr {
+	case "debug":
+		level = slog.LevelDebug
+	case "warn":
+		level = slog.LevelWarn
+	case "error":
+		level = slog.LevelError
+	default:
+		level = slog.LevelInfo
+	}
+	opts := &slog.HandlerOptions{Level: level}
+	if format == "json" {
+		return slog.New(slog.NewJSONHandler(w, opts))
+	}
+	return slog.New(slog.NewTextHandler(w, opts))
 }
 
 func runHealthcheck(ctx context.Context, httpAddr string) error {

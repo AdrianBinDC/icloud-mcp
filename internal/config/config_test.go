@@ -19,6 +19,8 @@ func clearConfigEnv(t *testing.T) {
 		"MCP_HTTP_ADDR",
 		"MCP_AUTH_TOKEN",
 		"MCP_STATELESS",
+		"MCP_LOG_LEVEL",
+		"MCP_LOG_FORMAT",
 		"ICLOUD_READ_ONLY",
 		"ICLOUD_DISABLE_SEND",
 		"ICLOUD_IMAP_ADDR",
@@ -257,6 +259,39 @@ func TestMCPPortSingleSourceOfTruth(t *testing.T) {
 		}
 		if cfg.Stateless {
 			t.Errorf("Stateless = true, want false when MCP_STATELESS=false")
+		}
+	})
+
+	t.Run("MCP_LOG_LEVEL and MCP_LOG_FORMAT defaults and validation", func(t *testing.T) {
+		clearConfigEnv(t)
+		t.Setenv("ICLOUD_EMAIL", "alice@icloud.com")
+		t.Setenv("ICLOUD_APP_PASSWORD", "secret")
+		cfg, err := LoadFromEnv()
+		if err != nil {
+			t.Fatalf("LoadFromEnv() error: %v", err)
+		}
+		if cfg.LogLevel != "info" || cfg.LogFormat != "text" {
+			t.Errorf("got log (%q, %q), want (info, text)", cfg.LogLevel, cfg.LogFormat)
+		}
+
+		t.Setenv("MCP_LOG_LEVEL", "DEBUG")
+		t.Setenv("MCP_LOG_FORMAT", "JSON")
+		cfg, err = LoadFromEnv()
+		if err != nil {
+			t.Fatalf("LoadFromEnv() debug/json error: %v", err)
+		}
+		if cfg.LogLevel != "debug" || cfg.LogFormat != "json" {
+			t.Errorf("got log (%q, %q), want (debug, json)", cfg.LogLevel, cfg.LogFormat)
+		}
+
+		t.Setenv("MCP_LOG_LEVEL", "verbose")
+		if _, err := LoadFromEnv(); err == nil {
+			t.Fatal("expected error for invalid MCP_LOG_LEVEL")
+		}
+		t.Setenv("MCP_LOG_LEVEL", "info")
+		t.Setenv("MCP_LOG_FORMAT", "yaml")
+		if _, err := LoadFromEnv(); err == nil {
+			t.Fatal("expected error for invalid MCP_LOG_FORMAT")
 		}
 	})
 }

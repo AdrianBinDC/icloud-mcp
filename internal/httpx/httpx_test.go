@@ -94,6 +94,34 @@ func TestHealthzAndLoggerPreserveFlusher(t *testing.T) {
 	if strings.Contains(logBuf.String(), "top-secret-do-not-log") {
 		t.Errorf("Authorization header leaked into logs: %s", logBuf.String())
 	}
+	if !strings.Contains(logBuf.String(), "response_bytes=") {
+		t.Errorf("expected response_bytes in HTTP request log: %s", logBuf.String())
+	}
+}
+
+func TestBearerAuthWithLoggerDoesNotLeakToken(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+
+	protected := BearerAuthWithLogger("real-secret-token", logger, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	req.Header.Set("Authorization", "Bearer wrong-attempt-secret")
+	rec := httptest.NewRecorder()
+	protected.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", rec.Code)
+	}
+	logs := logBuf.String()
+	if !strings.Contains(logs, "mcp auth rejected") || !strings.Contains(logs, "reason=invalid_token") {
+		t.Errorf("expected auth rejection log with reason=invalid_token, got: %s", logs)
+	}
+	if strings.Contains(logs, "wrong-attempt-secret") || strings.Contains(logs, "real-secret-token") {
+		t.Errorf("token leaked into auth rejection logs: %s", logs)
+	}
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

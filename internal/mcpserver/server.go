@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/AdrianBinDC/icloud-mcp/internal/calendar"
 	"github.com/AdrianBinDC/icloud-mcp/internal/config"
@@ -19,6 +20,10 @@ import (
 const (
 	ServerName    = "icloud-mcp"
 	ServerVersion = "0.1.0"
+
+	// largeResponseWarnBytes triggers a warning log (~8k tokens) so context-heavy
+	// responses are immediately visible in server logs.
+	largeResponseWarnBytes = 32 * 1024
 )
 
 var (
@@ -33,6 +38,15 @@ type Deps struct {
 	Calendar *calendar.Service
 	Contacts *contacts.Service
 	Logger   *slog.Logger
+}
+
+// toolMeta collects strictly non-PII operational attributes for structured tool call logs.
+type toolMeta struct {
+	attrs []slog.Attr
+}
+
+func (m *toolMeta) Add(attr slog.Attr) {
+	m.attrs = append(m.attrs, attr)
 }
 
 // NewServer constructs an *mcp.Server with all 21 iCloud tools registered.
@@ -66,9 +80,80 @@ func NewHTTPHandler(deps Deps) http.Handler {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", httpx.HealthzHandler(ServerVersion))
-	mux.Handle("/mcp", httpx.RequestLogger(deps.Logger, httpx.BearerAuth(deps.Config.AuthToken, streamable)))
+	mux.Handle("/mcp", httpx.RequestLogger(
+		deps.Logger,
+		httpx.BearerAuthWithLogger(deps.Config.AuthToken, deps.Logger, streamable),
+	))
 
 	return mux
+}
+
+func addLoggedTool[In any](
+	srv *mcp.Server,
+	deps Deps,
+	tool *mcp.Tool,
+	fn func(ctx context.Context, args In, meta *toolMeta) (any, error),
+) {
+	mcp.AddTool(srv, tool, func(ctx context.Context, _ *mcp.CallToolRequest, args In) (*mcp.CallToolResult, any, error) {
+		start := time.Now()
+		meta := &toolMeta{}
+
+		out, err := fn(ctx, args, meta)
+		durationMs := time.Since(start).Milliseconds()
+
+		if err != nil {
+			outcome := "error"
+			if errors.Is(err, errReadOnlyBlocked) || errors.Is(err, errSendDisabledBlocked) {
+				outcome = "blocked"
+			}
+			logToolCall(deps.Logger, slog.LevelWarn, tool.Name, outcome, durationMs, 0, err, meta.attrs)
+			return nil, nil, err
+		}
+
+		res, respBytes, marshalErr := jsonResultWithSize(out)
+		if marshalErr != nil {
+			logToolCall(deps.Logger, slog.LevelError, tool.Name, "error", durationMs, 0, marshalErr, meta.attrs)
+			return nil, nil, marshalErr
+		}
+
+		logToolCall(deps.Logger, slog.LevelInfo, tool.Name, "ok", durationMs, respBytes, nil, meta.attrs)
+		if respBytes >= largeResponseWarnBytes && deps.Logger != nil {
+			deps.Logger.Warn("large mcp tool response",
+				"tool", tool.Name,
+				"response_bytes", respBytes,
+				"approx_tokens", respBytes/4,
+			)
+		}
+		return res, nil, nil
+	})
+}
+
+func logToolCall(
+	logger *slog.Logger,
+	level slog.Level,
+	toolName string,
+	outcome string,
+	durationMs int64,
+	responseBytes int,
+	err error,
+	extra []slog.Attr,
+) {
+	if logger == nil {
+		return
+	}
+	attrs := make([]slog.Attr, 0, 6+len(extra))
+	attrs = append(attrs,
+		slog.String("tool", toolName),
+		slog.String("outcome", outcome),
+		slog.Int64("duration_ms", durationMs),
+		slog.Int("response_bytes", responseBytes),
+		slog.Int("approx_tokens", responseBytes/4),
+	)
+	if err != nil {
+		attrs = append(attrs, slog.String("error", err.Error()))
+	}
+	attrs = append(attrs, extra...)
+	logger.LogAttrs(context.Background(), level, "mcp tool call", attrs...)
 }
 
 func withOpTimeout(ctx context.Context, cfg config.Config) (context.Context, context.CancelFunc) {
@@ -76,22 +161,19 @@ func withOpTimeout(ctx context.Context, cfg config.Config) (context.Context, con
 	if timeout <= 0 {
 		timeout = config.DefaultOpTimeout
 	}
-	if _, hasDeadline := ctx.Deadline(); hasDeadline {
-		return context.WithTimeout(ctx, timeout)
-	}
 	return context.WithTimeout(ctx, timeout)
 }
 
-func jsonResult(v any) (*mcp.CallToolResult, any, error) {
+func jsonResultWithSize(v any) (*mcp.CallToolResult, int, error) {
 	data, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
-		return nil, nil, fmt.Errorf("marshal tool result: %w", err)
+		return nil, 0, fmt.Errorf("marshal tool result: %w", err)
 	}
 	return &mcp.CallToolResult{
 		Content: []mcp.Content{
 			&mcp.TextContent{Text: string(data)},
 		},
-	}, nil, nil
+	}, len(data), nil
 }
 
 func checkWritable(cfg config.Config) error {

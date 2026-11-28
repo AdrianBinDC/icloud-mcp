@@ -1,6 +1,7 @@
 package mcpserver
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -526,5 +528,139 @@ func TestStatelessSurvivesServerRestart(t *testing.T) {
 	}
 	if !strings.Contains(extractText(t, res2), "iCloud Contacts") {
 		t.Errorf("unexpected post-restart response: %s", extractText(t, res2))
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestToolLoggingTelemetryAndNoPIILeakage(t *testing.T) {
+	email := "alice@icloud.com"
+	pass := "app-secret"
+	imapAddr := startTestIMAP(t, email, pass)
+	calTS := startTestCalDAV(t)
+	cardTS := startTestCardDAV(t)
+
+	cfg := config.Config{
+		Email:       email,
+		AppPassword: pass,
+		FromEmail:   email,
+		HTTPAddr:    "127.0.0.1:18420",
+		AuthToken:   "test-bearer-token",
+		Stateless:   true,
+		ReadOnly:    true,
+		IMAPAddr:    imapAddr,
+		SMTPHost:    "127.0.0.1",
+		SMTPPort:    587,
+		CalDAVURL:   calTS.URL,
+		CardDAVURL:  cardTS.URL,
+		OpTimeout:   10 * time.Second,
+	}
+
+	var logBuf syncBuffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	mailSvc := mail.NewService(cfg, mail.WithIMAPDialFunc(func(_ context.Context, addr string) (*imapclient.Client, error) {
+		return imapclient.DialInsecure(addr, nil)
+	}))
+	handler := NewHTTPHandler(Deps{
+		Config:   cfg,
+		Mail:     mailSvc,
+		Calendar: calendar.NewService(cfg),
+		Contacts: contacts.NewService(cfg),
+		Logger:   logger,
+	})
+	ts := httptest.NewServer(handler)
+	t.Cleanup(ts.Close)
+
+	session := connectMCPClient(t, ts.URL+"/mcp", "test-bearer-token")
+	ctx := context.Background()
+
+	// Search with sensitive query/from strings, read full message, dry-run unsubscribe, and hit a read-only block.
+	_, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "mail_search_messages",
+		Arguments: map[string]any{
+			"from":             "news@example.com",
+			"query":            "secret-search-term",
+			"newsletters_only": true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("mail_search_messages: %v", err)
+	}
+
+	_, err = session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "mail_get_message",
+		Arguments: map[string]any{"uid": 1},
+	})
+	if err != nil {
+		t.Fatalf("mail_get_message: %v", err)
+	}
+
+	_, err = session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "mail_unsubscribe",
+		Arguments: map[string]any{"uid": 1, "dry_run": true},
+	})
+	if err != nil {
+		t.Fatalf("mail_unsubscribe dry_run: %v", err)
+	}
+
+	_, err = session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "mail_create_draft",
+		Arguments: map[string]any{"subject": "Private Draft Subject", "body": "Top secret draft body"},
+	})
+	if err != nil {
+		t.Fatalf("mail_create_draft: %v", err)
+	}
+
+	logs := logBuf.String()
+
+	// Verify rich operational telemetry is present.
+	for _, want := range []string{
+		`msg="mcp tool call"`,
+		"tool=mail_search_messages",
+		"tool=mail_get_message",
+		"tool=mail_unsubscribe",
+		"tool=mail_create_draft",
+		"outcome=ok",
+		"outcome=blocked",
+		"response_bytes=",
+		"approx_tokens=",
+		"body_chars=",
+		"unsub_method=one_click_post",
+	} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("expected logs to contain %q\nfull logs:\n%s", want, logs)
+		}
+	}
+
+	// Verify ZERO PII, message contents, search terms, or credentials leaked.
+	for _, forbidden := range []string{
+		"Weekly Digest",
+		"news@example.com",
+		"Hello newsletter!",
+		"secret-search-term",
+		"Private Draft Subject",
+		"Top secret draft body",
+		"test-bearer-token",
+		pass,
+	} {
+		if strings.Contains(logs, forbidden) {
+			t.Errorf("sensitive value %q leaked into logs!\nfull logs:\n%s", forbidden, logs)
+		}
 	}
 }

@@ -2,6 +2,7 @@ package mcpserver
 
 import (
 	"context"
+	"log/slog"
 
 	"github.com/AdrianBinDC/icloud-mcp/internal/contacts"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -113,30 +114,60 @@ func mapPostalAddresses(in []postalAddressArg) []contacts.PostalAddress {
 	return out
 }
 
+func countUpdatedContactFields(args updateContactArgs) int {
+	n := 0
+	for _, p := range []*string{
+		args.GivenName, args.FamilyName, args.MiddleName, args.Prefix, args.Suffix,
+		args.FullName, args.Nickname, args.Organization, args.Title, args.Birthday, args.Note,
+	} {
+		if p != nil {
+			n++
+		}
+	}
+	if args.Emails != nil {
+		n++
+	}
+	if args.Phones != nil {
+		n++
+	}
+	if args.Addresses != nil {
+		n++
+	}
+	if args.URLs != nil {
+		n++
+	}
+	return n
+}
+
 func registerContactsTools(srv *mcp.Server, deps Deps) {
-	mcp.AddTool(srv, &mcp.Tool{
+	addLoggedTool(srv, deps, &mcp.Tool{
 		Name:        "contacts_list_address_books",
 		Description: "List all Apple iCloud Contacts CardDAV address books.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ listAddressBooksArgs) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, _ listAddressBooksArgs, meta *toolMeta) (any, error) {
 		ctx, cancel := withOpTimeout(ctx, deps.Config)
 		defer cancel()
 
 		books, err := deps.Contacts.ListAddressBooks(ctx)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		if books == nil {
 			books = []contacts.AddressBook{}
 		}
-		return jsonResult(map[string]any{"address_books": books})
+		meta.Add(slog.Int("result_count", len(books)))
+		return map[string]any{"address_books": books}, nil
 	})
 
-	mcp.AddTool(srv, &mcp.Tool{
+	addLoggedTool(srv, deps, &mcp.Tool{
 		Name:        "contacts_search_contacts",
 		Description: "Search Apple iCloud Contacts by name, email, organization, note, or phone digits.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, args searchContactsArgs) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, args searchContactsArgs, meta *toolMeta) (any, error) {
 		ctx, cancel := withOpTimeout(ctx, deps.Config)
 		defer cancel()
+
+		meta.Add(slog.Bool("has_query", args.Query != ""))
+		meta.Add(slog.Bool("all_address_books", args.AddressBookPath == ""))
+		meta.Add(slog.Int("limit", args.Limit))
 
 		results, err := deps.Contacts.SearchContacts(ctx, contacts.SearchContactsRequest{
 			Query:           args.Query,
@@ -144,20 +175,23 @@ func registerContactsTools(srv *mcp.Server, deps Deps) {
 			Limit:           args.Limit,
 		})
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		if results == nil {
 			results = []contacts.ContactSummary{}
 		}
-		return jsonResult(map[string]any{"contacts": results, "count": len(results)})
+		meta.Add(slog.Int("result_count", len(results)))
+		return map[string]any{"contacts": results, "count": len(results)}, nil
 	})
 
-	mcp.AddTool(srv, &mcp.Tool{
+	addLoggedTool(srv, deps, &mcp.Tool{
 		Name:        "contacts_get_contact",
 		Description: "Fetch full vCard details for a single iCloud Contact by contact_path or uid.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, args getContactArgs) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, args getContactArgs, meta *toolMeta) (any, error) {
 		ctx, cancel := withOpTimeout(ctx, deps.Config)
 		defer cancel()
+
+		meta.Add(slog.Bool("by_uid", args.ContactPath == "" && args.UID != ""))
 
 		detail, err := deps.Contacts.GetContact(ctx, contacts.GetContactRequest{
 			ContactPath:     args.ContactPath,
@@ -165,22 +199,29 @@ func registerContactsTools(srv *mcp.Server, deps Deps) {
 			UID:             args.UID,
 		})
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		return jsonResult(detail)
+		meta.Add(slog.Bool("has_photo", detail.HasPhoto))
+		meta.Add(slog.Int("email_count", len(detail.Emails)))
+		meta.Add(slog.Int("phone_count", len(detail.Phones)))
+		return detail, nil
 	})
 
-	mcp.AddTool(srv, &mcp.Tool{
+	addLoggedTool(srv, deps, &mcp.Tool{
 		Name:        "contacts_create_contact",
 		Description: "Create a new vCard 3.0 contact in Apple iCloud Contacts via CardDAV.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, args createContactArgs) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, args createContactArgs, meta *toolMeta) (any, error) {
+		meta.Add(slog.Int("email_count", len(args.Emails)))
+		meta.Add(slog.Int("phone_count", len(args.Phones)))
+		meta.Add(slog.Int("address_count", len(args.Addresses)))
+
 		if err := checkWritable(deps.Config); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		ctx, cancel := withOpTimeout(ctx, deps.Config)
 		defer cancel()
 
-		created, err := deps.Contacts.CreateContact(ctx, contacts.CreateContactRequest{
+		return deps.Contacts.CreateContact(ctx, contacts.CreateContactRequest{
 			AddressBookPath: args.AddressBookPath,
 			GivenName:       args.GivenName,
 			FamilyName:      args.FamilyName,
@@ -198,23 +239,21 @@ func registerContactsTools(srv *mcp.Server, deps Deps) {
 			URLs:            args.URLs,
 			Note:            args.Note,
 		})
-		if err != nil {
-			return nil, nil, err
-		}
-		return jsonResult(created)
 	})
 
-	mcp.AddTool(srv, &mcp.Tool{
+	addLoggedTool(srv, deps, &mcp.Tool{
 		Name:        "contacts_update_contact",
 		Description: "Non-destructively patch an existing iCloud Contact while preserving PHOTO, UID, and Apple X-AB* properties.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, args updateContactArgs) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, args updateContactArgs, meta *toolMeta) (any, error) {
+		meta.Add(slog.Int("fields_updated", countUpdatedContactFields(args)))
+
 		if err := checkWritable(deps.Config); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		ctx, cancel := withOpTimeout(ctx, deps.Config)
 		defer cancel()
 
-		updated, err := deps.Contacts.UpdateContact(ctx, contacts.UpdateContactRequest{
+		return deps.Contacts.UpdateContact(ctx, contacts.UpdateContactRequest{
 			ContactPath:  args.ContactPath,
 			GivenName:    args.GivenName,
 			FamilyName:   args.FamilyName,
@@ -232,25 +271,21 @@ func registerContactsTools(srv *mcp.Server, deps Deps) {
 			URLs:         args.URLs,
 			Note:         args.Note,
 		})
-		if err != nil {
-			return nil, nil, err
-		}
-		return jsonResult(updated)
 	})
 
-	mcp.AddTool(srv, &mcp.Tool{
+	addLoggedTool(srv, deps, &mcp.Tool{
 		Name:        "contacts_delete_contact",
 		Description: "Delete an iCloud Contact by its CardDAV contact_path.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, args deleteContactArgs) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, args deleteContactArgs, _ *toolMeta) (any, error) {
 		if err := checkWritable(deps.Config); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		ctx, cancel := withOpTimeout(ctx, deps.Config)
 		defer cancel()
 
 		if err := deps.Contacts.DeleteContact(ctx, args.ContactPath); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		return jsonResult(map[string]any{"deleted": true, "contact_path": args.ContactPath})
+		return map[string]any{"deleted": true, "contact_path": args.ContactPath}, nil
 	})
 }
