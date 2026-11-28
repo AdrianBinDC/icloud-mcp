@@ -1,0 +1,224 @@
+package httpx
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestBearerAuthMiddleware(t *testing.T) {
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
+
+	protected := BearerAuth("super-secret-token", okHandler)
+
+	tests := []struct {
+		name       string
+		authHeader string
+		wantStatus int
+	}{
+		{name: "missing header", authHeader: "", wantStatus: http.StatusUnauthorized},
+		{name: "wrong scheme", authHeader: "Basic dXNlcjpwYXNz", wantStatus: http.StatusUnauthorized},
+		{name: "wrong token", authHeader: "Bearer wrong-token", wantStatus: http.StatusUnauthorized},
+		{name: "valid token", authHeader: "Bearer super-secret-token", wantStatus: http.StatusOK},
+		{name: "case-insensitive scheme", authHeader: "bearer super-secret-token", wantStatus: http.StatusOK},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+			if tc.authHeader != "" {
+				req.Header.Set("Authorization", tc.authHeader)
+			}
+			rec := httptest.NewRecorder()
+			protected.ServeHTTP(rec, req)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d", rec.Code, tc.wantStatus)
+			}
+			if tc.wantStatus == http.StatusUnauthorized && rec.Header().Get("WWW-Authenticate") != "Bearer" {
+				t.Errorf("missing WWW-Authenticate: Bearer header")
+			}
+		})
+	}
+
+	t.Run("empty token disables auth", func(t *testing.T) {
+		unprotected := BearerAuth("", okHandler)
+		req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+		rec := httptest.NewRecorder()
+		unprotected.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+	})
+}
+
+func TestHealthzAndLoggerPreserveFlusher(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+
+	var flushed bool
+	h := RequestLogger(logger, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+			flushed = true
+		}
+		HealthzHandler("1.2.3")(w, r)
+	}))
+
+	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	req.Header.Set("Authorization", "Bearer top-secret-do-not-log")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if !flushed {
+		t.Errorf("expected RequestLogger response writer to implement http.Flusher")
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	var payload map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("unmarshal healthz json: %v", err)
+	}
+	if payload["status"] != "ok" || payload["version"] != "1.2.3" {
+		t.Errorf("unexpected healthz payload: %+v", payload)
+	}
+	if strings.Contains(logBuf.String(), "top-secret-do-not-log") {
+		t.Errorf("Authorization header leaked into logs: %s", logBuf.String())
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestDAVHTTPClientRedirectsAndSecurity(t *testing.T) {
+	t.Run("preserves auth, method, depth, and body across iCloud regional pod 301 redirect", func(t *testing.T) {
+		var sawPodReq bool
+		var gotMethod, gotDepth, gotBody, gotUser, gotPass string
+
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Host {
+			case "caldav.icloud.com":
+				u, p, ok := r.BasicAuth()
+				if !ok || u != "alice@icloud.com" || p != "app-pass" {
+					t.Errorf("initial request missing basic auth")
+				}
+				return &http.Response{
+					StatusCode: http.StatusMovedPermanently,
+					Header:     http.Header{"Location": []string{"https://p42-caldav.icloud.com/12345/calendars/"}},
+					Body:       io.NopCloser(strings.NewReader("")),
+					Request:    r,
+				}, nil
+			case "p42-caldav.icloud.com":
+				sawPodReq = true
+				gotMethod = r.Method
+				gotDepth = r.Header.Get("Depth")
+				b, _ := io.ReadAll(r.Body)
+				gotBody = string(b)
+				gotUser, gotPass, _ = r.BasicAuth()
+				return &http.Response{
+					StatusCode: http.StatusMultiStatus,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader("<multistatus/>")),
+					Request:    r,
+				}, nil
+			default:
+				t.Fatalf("unexpected host %q", r.URL.Host)
+				return nil, nil
+			}
+		})
+
+		client := NewDAVHTTPClientWithTransport("https://caldav.icloud.com", "alice@icloud.com", "app-pass", 5*time.Second, rt)
+		xmlBody := "<d:propfind xmlns:d=\"DAV:\"/>"
+		req, err := http.NewRequest("PROPFIND", "https://caldav.icloud.com/.well-known/caldav", strings.NewReader(xmlBody))
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		req.Header.Set("Depth", "0")
+		req.Header.Set("Content-Type", "application/xml")
+
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("client.Do() error: %v", err)
+		}
+		defer resp.Body.Close()
+
+		if !sawPodReq {
+			t.Fatal("expected redirected request to reach p42-caldav.icloud.com")
+		}
+		if gotMethod != "PROPFIND" {
+			t.Errorf("redirected method = %q, want PROPFIND", gotMethod)
+		}
+		if gotDepth != "0" {
+			t.Errorf("redirected Depth = %q, want 0", gotDepth)
+		}
+		if gotBody != xmlBody {
+			t.Errorf("redirected body = %q, want %q", gotBody, xmlBody)
+		}
+		if gotUser != "alice@icloud.com" || gotPass != "app-pass" {
+			t.Errorf("redirected basic auth = (%q, %q), want (alice@icloud.com, app-pass)", gotUser, gotPass)
+		}
+	})
+
+	t.Run("refuses redirect to untrusted third-party domain", func(t *testing.T) {
+		var hitEvil bool
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "evil.example.com" {
+				hitEvil = true
+			}
+			return &http.Response{
+				StatusCode: http.StatusFound,
+				Header:     http.Header{"Location": []string{"https://evil.example.com/steal"}},
+				Body:       io.NopCloser(strings.NewReader("")),
+				Request:    r,
+			}, nil
+		})
+
+		client := NewDAVHTTPClientWithTransport("https://caldav.icloud.com", "alice@icloud.com", "app-pass", 5*time.Second, rt)
+		req, _ := http.NewRequest("PROPFIND", "https://caldav.icloud.com/", nil)
+		resp, err := client.Do(req)
+		if err == nil {
+			resp.Body.Close()
+			t.Fatal("expected error when redirecting to untrusted host evil.example.com")
+		}
+		if hitEvil {
+			t.Fatal("client must never send request to untrusted redirect host")
+		}
+	})
+
+	t.Run("strips Authorization if called directly against untrusted host", func(t *testing.T) {
+		var sawAuth string
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			sawAuth = r.Header.Get("Authorization")
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader("ok")),
+				Request:    r,
+			}, nil
+		})
+
+		client := NewDAVHTTPClientWithTransport("https://caldav.icloud.com", "alice@icloud.com", "app-pass", 5*time.Second, rt)
+		req, _ := http.NewRequest(http.MethodGet, "https://evil.example.com/", nil)
+		req.Header.Set("Authorization", "Basic leaked")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		resp.Body.Close()
+		if sawAuth != "" {
+			t.Errorf("expected Authorization header stripped for untrusted host, got %q", sawAuth)
+		}
+	})
+}
