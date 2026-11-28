@@ -130,7 +130,7 @@ func runHealthcheck(ctx context.Context, httpAddr string) error {
 	if err != nil {
 		return fmt.Errorf("request %s: %w", target, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	_, _ = io.Copy(io.Discard, resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
@@ -161,9 +161,9 @@ func runCheck(
 		cancel()
 		if err != nil {
 			failed++
-			fmt.Fprintf(out, "[FAIL] Mail IMAP (%s): %v\n", cfg.IMAPAddr, err)
+			_, _ = fmt.Fprintf(out, "[FAIL] Mail IMAP (%s): %v\n", cfg.IMAPAddr, err)
 		} else {
-			fmt.Fprintf(out, "[PASS] Mail IMAP (%s): authenticated, %d mailboxes found\n", cfg.IMAPAddr, len(boxes))
+			_, _ = fmt.Fprintf(out, "[PASS] Mail IMAP (%s): authenticated, %d mailboxes found\n", cfg.IMAPAddr, len(boxes))
 		}
 	}
 
@@ -174,9 +174,9 @@ func runCheck(
 		cancel()
 		if err != nil {
 			failed++
-			fmt.Fprintf(out, "[FAIL] Mail SMTP (%s:%d): %v\n", cfg.SMTPHost, cfg.SMTPPort, err)
+			_, _ = fmt.Fprintf(out, "[FAIL] Mail SMTP (%s:%d): %v\n", cfg.SMTPHost, cfg.SMTPPort, err)
 		} else {
-			fmt.Fprintf(out, "[PASS] Mail SMTP (%s:%d): STARTTLS + auth succeeded\n", cfg.SMTPHost, cfg.SMTPPort)
+			_, _ = fmt.Fprintf(out, "[PASS] Mail SMTP (%s:%d): STARTTLS + auth succeeded\n", cfg.SMTPHost, cfg.SMTPPort)
 		}
 	}
 
@@ -187,13 +187,13 @@ func runCheck(
 		cancel()
 		if err != nil {
 			failed++
-			fmt.Fprintf(out, "[FAIL] Calendar CalDAV (%s): %v\n", cfg.CalDAVURL, err)
+			_, _ = fmt.Fprintf(out, "[FAIL] Calendar CalDAV (%s): %v\n", cfg.CalDAVURL, err)
 		} else {
 			pod := calSvc.PodHost()
 			if pod == "" {
 				pod = cfg.CalDAVURL
 			}
-			fmt.Fprintf(out, "[PASS] Calendar CalDAV: pod %s, %d event calendars found\n", pod, len(cals))
+			_, _ = fmt.Fprintf(out, "[PASS] Calendar CalDAV: pod %s, %d event calendars found\n", pod, len(cals))
 		}
 	}
 
@@ -204,13 +204,13 @@ func runCheck(
 		cancel()
 		if err != nil {
 			failed++
-			fmt.Fprintf(out, "[FAIL] Contacts CardDAV (%s): %v\n", cfg.CardDAVURL, err)
+			_, _ = fmt.Fprintf(out, "[FAIL] Contacts CardDAV (%s): %v\n", cfg.CardDAVURL, err)
 		} else {
 			pod := cardSvc.PodHost()
 			if pod == "" {
 				pod = cfg.CardDAVURL
 			}
-			fmt.Fprintf(out, "[PASS] Contacts CardDAV: pod %s, %d address books found\n", pod, len(books))
+			_, _ = fmt.Fprintf(out, "[PASS] Contacts CardDAV: pod %s, %d address books found\n", pod, len(books))
 		}
 	}
 

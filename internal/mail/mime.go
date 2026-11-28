@@ -150,13 +150,13 @@ func parseMIMEMessage(raw []byte, maxBodyChars int) (*parsedMessage, error) {
 				continue
 			}
 
-			switch {
-			case ct == "text/plain":
+			switch ct {
+			case "text/plain":
 				b, _ := io.ReadAll(part.Body)
 				if len(b) > 0 {
 					plainParts = append(plainParts, string(b))
 				}
-			case ct == "text/html":
+			case "text/html":
 				b, _ := io.ReadAll(part.Body)
 				if len(b) > 0 {
 					htmlParts = append(htmlParts, string(b))

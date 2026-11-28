@@ -485,7 +485,7 @@ func cardToDetail(contactPath, etag string, card vcard.Card) *ContactDetail {
 		var typ, label string
 		if a.Field != nil {
 			typ = extractFieldType(a.Field)
-			label = groupLabels[strings.ToLower(a.Field.Group)]
+			label = groupLabels[strings.ToLower(a.Group)]
 		}
 		street := strings.TrimSpace(a.StreetAddress)
 		if ext := strings.TrimSpace(a.ExtendedAddress); ext != "" {

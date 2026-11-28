@@ -273,7 +273,7 @@ func (d *discoveryHTTPClient) Do(req *http.Request) (*http.Response, error) {
 	const maxInspectBytes = 1 << 20
 	bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxInspectBytes))
 	if readErr != nil {
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		return nil, readErr
 	}
 	// Preserve any remaining unread bytes if the response unexpectedly exceeded maxInspectBytes.
