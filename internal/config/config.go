@@ -16,6 +16,8 @@ const (
 	DefaultBindHost   = "127.0.0.1"
 	DefaultPort       = 18420
 	DefaultHTTPAddr   = "127.0.0.1:18420"
+	DefaultLogLevel   = "info"
+	DefaultLogFormat  = "text"
 	DefaultIMAPAddr   = "imap.mail.me.com:993"
 	DefaultSMTPHost   = "smtp.mail.me.com"
 	DefaultSMTPPort   = 587
@@ -36,6 +38,8 @@ type Config struct {
 	HTTPAddr  string
 	AuthToken string
 	Stateless bool
+	LogLevel  string
+	LogFormat string
 
 	ReadOnly    bool
 	DisableSend bool
@@ -77,6 +81,8 @@ func LoadFromEnv() (Config, error) {
 		BindHost:    envOrDefault("MCP_BIND_HOST", DefaultBindHost),
 		Port:        DefaultPort,
 		AuthToken:   strings.TrimSpace(os.Getenv("MCP_AUTH_TOKEN")),
+		LogLevel:    strings.ToLower(envOrDefault("MCP_LOG_LEVEL", DefaultLogLevel)),
+		LogFormat:   strings.ToLower(envOrDefault("MCP_LOG_FORMAT", DefaultLogFormat)),
 		IMAPAddr:    envOrDefault("ICLOUD_IMAP_ADDR", DefaultIMAPAddr),
 		SMTPHost:    envOrDefault("ICLOUD_SMTP_HOST", DefaultSMTPHost),
 		SMTPPort:    DefaultSMTPPort,
@@ -153,6 +159,16 @@ func LoadFromEnv() (Config, error) {
 	}
 	if err := validateHTTPURL("ICLOUD_CARDDAV_URL", cfg.CardDAVURL); err != nil {
 		return Config{}, err
+	}
+	switch cfg.LogLevel {
+	case "debug", "info", "warn", "error":
+	default:
+		return Config{}, fmt.Errorf("invalid MCP_LOG_LEVEL %q: must be debug, info, warn, or error", cfg.LogLevel)
+	}
+	switch cfg.LogFormat {
+	case "text", "json":
+	default:
+		return Config{}, fmt.Errorf("invalid MCP_LOG_FORMAT %q: must be text or json", cfg.LogFormat)
 	}
 
 	return cfg, nil

@@ -2,6 +2,7 @@ package mcpserver
 
 import (
 	"context"
+	"log/slog"
 
 	"github.com/AdrianBinDC/icloud-mcp/internal/mail"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -83,11 +84,18 @@ type unsubscribeArgs struct {
 	ArchiveAfter bool   `json:"archive_after,omitempty" jsonschema:"If true and automated unsubscribe succeeds, move the message to Archive"`
 }
 
+func mailboxOrDefault(name string) string {
+	if name == "" {
+		return "INBOX"
+	}
+	return name
+}
+
 func registerMailTools(srv *mcp.Server, deps Deps) {
-	mcp.AddTool(srv, &mcp.Tool{
+	addLoggedTool(srv, deps, &mcp.Tool{
 		Name:        "mail_list_mailboxes",
 		Description: "List all Apple iCloud Mail IMAP mailboxes with special-use roles and optional message/unread counts.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, args listMailboxesArgs) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, args listMailboxesArgs, meta *toolMeta) (any, error) {
 		ctx, cancel := withOpTimeout(ctx, deps.Config)
 		defer cancel()
 
@@ -95,22 +103,36 @@ func registerMailTools(srv *mcp.Server, deps Deps) {
 		if args.IncludeCounts != nil {
 			includeCounts = *args.IncludeCounts
 		}
+		meta.Add(slog.Bool("include_counts", includeCounts))
+
 		mailboxes, err := deps.Mail.ListMailboxes(ctx, includeCounts)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		if mailboxes == nil {
 			mailboxes = []mail.Mailbox{}
 		}
-		return jsonResult(map[string]any{"mailboxes": mailboxes})
+		meta.Add(slog.Int("result_count", len(mailboxes)))
+		return map[string]any{"mailboxes": mailboxes}, nil
 	})
 
-	mcp.AddTool(srv, &mcp.Tool{
+	addLoggedTool(srv, deps, &mcp.Tool{
 		Name:        "mail_search_messages",
 		Description: "Search iCloud Mail messages newest-first with newsletter and one-click unsubscribe detection metadata.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, args searchMessagesArgs) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, args searchMessagesArgs, meta *toolMeta) (any, error) {
 		ctx, cancel := withOpTimeout(ctx, deps.Config)
 		defer cancel()
+
+		meta.Add(slog.String("mailbox", mailboxOrDefault(args.Mailbox)))
+		meta.Add(slog.Int("limit", args.Limit))
+		meta.Add(slog.Bool("newsletters_only", args.NewslettersOnly))
+		meta.Add(slog.Bool("unread_only", args.UnreadOnly))
+		meta.Add(slog.Bool("flagged_only", args.FlaggedOnly))
+		meta.Add(slog.Bool("has_query", args.Query != ""))
+		meta.Add(slog.Bool("has_from", args.From != ""))
+		meta.Add(slog.Bool("has_to", args.To != ""))
+		meta.Add(slog.Bool("has_subject", args.Subject != ""))
+		meta.Add(slog.Bool("has_date_range", args.Since != "" || args.Before != ""))
 
 		messages, err := deps.Mail.SearchMessages(ctx, mail.SearchRequest{
 			Mailbox:         args.Mailbox,
@@ -126,20 +148,26 @@ func registerMailTools(srv *mcp.Server, deps Deps) {
 			Limit:           args.Limit,
 		})
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		if messages == nil {
 			messages = []mail.MessageSummary{}
 		}
-		return jsonResult(map[string]any{"messages": messages, "count": len(messages)})
+		meta.Add(slog.Int("result_count", len(messages)))
+		return map[string]any{"messages": messages, "count": len(messages)}, nil
 	})
 
-	mcp.AddTool(srv, &mcp.Tool{
+	addLoggedTool(srv, deps, &mcp.Tool{
 		Name:        "mail_get_message",
 		Description: "Fetch a full iCloud email by UID without marking it read by default, including headers, cleaned body text, unsubscribe info, and attachment metadata.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, args getMessageArgs) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, args getMessageArgs, meta *toolMeta) (any, error) {
 		ctx, cancel := withOpTimeout(ctx, deps.Config)
 		defer cancel()
+
+		meta.Add(slog.String("mailbox", mailboxOrDefault(args.Mailbox)))
+		meta.Add(slog.Bool("mark_as_read", args.MarkAsRead))
+		meta.Add(slog.Bool("include_raw_html", args.IncludeRawHTML))
+		meta.Add(slog.Int("max_body_chars", args.MaxBodyChars))
 
 		detail, err := deps.Mail.GetMessage(ctx, mail.GetMessageRequest{
 			Mailbox:        args.Mailbox,
@@ -149,22 +177,33 @@ func registerMailTools(srv *mcp.Server, deps Deps) {
 			MaxBodyChars:   args.MaxBodyChars,
 		})
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		return jsonResult(detail)
+		meta.Add(slog.Int("body_chars", len(detail.Body)))
+		meta.Add(slog.Bool("body_truncated", detail.BodyTruncated))
+		meta.Add(slog.Int("attachment_count", len(detail.Attachments)))
+		meta.Add(slog.Bool("can_unsubscribe", detail.Unsubscribe.CanUnsubscribe))
+		meta.Add(slog.String("unsub_method", detail.Unsubscribe.Method))
+		return detail, nil
 	})
 
-	mcp.AddTool(srv, &mcp.Tool{
+	addLoggedTool(srv, deps, &mcp.Tool{
 		Name:        "mail_send_message",
 		Description: "Send an email via iCloud SMTP (STARTTLS). Supports replying in-thread via in_reply_to and references.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, args sendMessageArgs) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, args sendMessageArgs, meta *toolMeta) (any, error) {
+		meta.Add(slog.Int("to_count", len(args.To)))
+		meta.Add(slog.Int("cc_count", len(args.Cc)))
+		meta.Add(slog.Int("bcc_count", len(args.Bcc)))
+		meta.Add(slog.Bool("has_html", args.HTMLBody != ""))
+		meta.Add(slog.Bool("is_reply", args.InReplyTo != ""))
+
 		if err := checkSendAllowed(deps.Config); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		ctx, cancel := withOpTimeout(ctx, deps.Config)
 		defer cancel()
 
-		res, err := deps.Mail.SendMessage(ctx, mail.SendMessageRequest{
+		return deps.Mail.SendMessage(ctx, mail.SendMessageRequest{
 			To:         args.To,
 			Cc:         args.Cc,
 			Bcc:        args.Bcc,
@@ -175,23 +214,25 @@ func registerMailTools(srv *mcp.Server, deps Deps) {
 			InReplyTo:  args.InReplyTo,
 			References: args.References,
 		})
-		if err != nil {
-			return nil, nil, err
-		}
-		return jsonResult(res)
 	})
 
-	mcp.AddTool(srv, &mcp.Tool{
+	addLoggedTool(srv, deps, &mcp.Tool{
 		Name:        "mail_create_draft",
 		Description: "Save a new email draft directly into the iCloud Mail Drafts mailbox.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, args createDraftArgs) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, args createDraftArgs, meta *toolMeta) (any, error) {
+		meta.Add(slog.Int("to_count", len(args.To)))
+		meta.Add(slog.Int("cc_count", len(args.Cc)))
+		meta.Add(slog.Int("bcc_count", len(args.Bcc)))
+		meta.Add(slog.Bool("has_html", args.HTMLBody != ""))
+		meta.Add(slog.Bool("is_reply", args.InReplyTo != ""))
+
 		if err := checkWritable(deps.Config); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		ctx, cancel := withOpTimeout(ctx, deps.Config)
 		defer cancel()
 
-		res, err := deps.Mail.CreateDraft(ctx, mail.CreateDraftRequest{
+		return deps.Mail.CreateDraft(ctx, mail.CreateDraftRequest{
 			To:         args.To,
 			Cc:         args.Cc,
 			Bcc:        args.Bcc,
@@ -201,18 +242,17 @@ func registerMailTools(srv *mcp.Server, deps Deps) {
 			InReplyTo:  args.InReplyTo,
 			References: args.References,
 		})
-		if err != nil {
-			return nil, nil, err
-		}
-		return jsonResult(res)
 	})
 
-	mcp.AddTool(srv, &mcp.Tool{
+	addLoggedTool(srv, deps, &mcp.Tool{
 		Name:        "mail_update_flags",
 		Description: "Update read/unread (seen), flagged/starred, or answered flags on one or more iCloud Mail messages by UID.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, args updateFlagsArgs) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, args updateFlagsArgs, meta *toolMeta) (any, error) {
+		meta.Add(slog.String("mailbox", mailboxOrDefault(args.Mailbox)))
+		meta.Add(slog.Int("uid_count", len(args.UIDs)))
+
 		if err := checkWritable(deps.Config); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		ctx, cancel := withOpTimeout(ctx, deps.Config)
 		defer cancel()
@@ -224,17 +264,21 @@ func registerMailTools(srv *mcp.Server, deps Deps) {
 			Flagged:  args.Flagged,
 			Answered: args.Answered,
 		}); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		return jsonResult(map[string]any{"updated": true, "uids": args.UIDs})
+		return map[string]any{"updated": true, "uids": args.UIDs}, nil
 	})
 
-	mcp.AddTool(srv, &mcp.Tool{
+	addLoggedTool(srv, deps, &mcp.Tool{
 		Name:        "mail_move_message",
 		Description: "Move one or more iCloud Mail messages by UID to another mailbox (supports aliases like archive, trash, junk, inbox).",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, args moveMessageArgs) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, args moveMessageArgs, meta *toolMeta) (any, error) {
+		meta.Add(slog.String("source_mailbox", mailboxOrDefault(args.SourceMailbox)))
+		meta.Add(slog.String("destination_mailbox", args.DestinationMailbox))
+		meta.Add(slog.Int("uid_count", len(args.UIDs)))
+
 		if err := checkWritable(deps.Config); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		ctx, cancel := withOpTimeout(ctx, deps.Config)
 		defer cancel()
@@ -244,21 +288,25 @@ func registerMailTools(srv *mcp.Server, deps Deps) {
 			UIDs:               args.UIDs,
 			DestinationMailbox: args.DestinationMailbox,
 		}); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		return jsonResult(map[string]any{
+		return map[string]any{
 			"moved":               true,
 			"uids":                args.UIDs,
 			"destination_mailbox": args.DestinationMailbox,
-		})
+		}, nil
 	})
 
-	mcp.AddTool(srv, &mcp.Tool{
+	addLoggedTool(srv, deps, &mcp.Tool{
 		Name:        "mail_delete_message",
 		Description: "Delete iCloud Mail messages by UID: moves to Deleted Messages by default, or permanently expunges when permanent=true.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, args deleteMessageArgs) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, args deleteMessageArgs, meta *toolMeta) (any, error) {
+		meta.Add(slog.String("mailbox", mailboxOrDefault(args.Mailbox)))
+		meta.Add(slog.Int("uid_count", len(args.UIDs)))
+		meta.Add(slog.Bool("permanent", args.Permanent))
+
 		if err := checkWritable(deps.Config); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		ctx, cancel := withOpTimeout(ctx, deps.Config)
 		defer cancel()
@@ -268,22 +316,26 @@ func registerMailTools(srv *mcp.Server, deps Deps) {
 			UIDs:      args.UIDs,
 			Permanent: args.Permanent,
 		}); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		return jsonResult(map[string]any{
+		return map[string]any{
 			"deleted":   true,
 			"uids":      args.UIDs,
 			"permanent": args.Permanent,
-		})
+		}, nil
 	})
 
-	mcp.AddTool(srv, &mcp.Tool{
+	addLoggedTool(srv, deps, &mcp.Tool{
 		Name:        "mail_unsubscribe",
 		Description: "Automatically unsubscribe from a newsletter using RFC 8058 One-Click POST, RFC 2369 mailto, or safely extracting a manual web link. Supports dry_run and archive_after.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, args unsubscribeArgs) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, args unsubscribeArgs, meta *toolMeta) (any, error) {
+		meta.Add(slog.String("mailbox", mailboxOrDefault(args.Mailbox)))
+		meta.Add(slog.Bool("dry_run", args.DryRun))
+		meta.Add(slog.Bool("archive_after", args.ArchiveAfter))
+
 		if !args.DryRun {
 			if err := checkWritable(deps.Config); err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 		}
 		ctx, cancel := withOpTimeout(ctx, deps.Config)
@@ -296,8 +348,11 @@ func registerMailTools(srv *mcp.Server, deps Deps) {
 			ArchiveAfter: args.ArchiveAfter,
 		})
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		return jsonResult(res)
+		meta.Add(slog.String("unsub_status", res.Status))
+		meta.Add(slog.String("unsub_method", res.Method))
+		meta.Add(slog.Bool("archived", res.Archived))
+		return res, nil
 	})
 }
