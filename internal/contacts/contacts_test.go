@@ -1,0 +1,792 @@
+package contacts
+
+import (
+	"bytes"
+	"context"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/AdrianBinDC/icloud-mcp/internal/config"
+	"github.com/emersion/go-vcard"
+)
+
+const (
+	testEmail       = "alice@icloud.com"
+	testAppPassword = "test-app-password"
+	testHomeSetPath = "/123456789/carddavhome/"
+	testBookPath    = "/123456789/carddavhome/card/"
+)
+
+type storedCard struct {
+	raw     string
+	etag    string
+	modTime time.Time
+}
+
+type mockPodServer struct {
+	server *httptest.Server
+
+	mu            sync.Mutex
+	cards         map[string]storedCard
+	books         []AddressBook
+	nextStatusErr int
+	writeCount    atomic.Int32
+	requestCount  atomic.Int32
+	etagSeq       int
+}
+
+func newMockPodServer(t *testing.T, books []AddressBook) *mockPodServer {
+	t.Helper()
+	if len(books) == 0 {
+		books = []AddressBook{
+			{Path: testBookPath, Name: "Contacts", Description: "Default iCloud Address Book"},
+		}
+	}
+	m := &mockPodServer{
+		cards: make(map[string]storedCard),
+		books: books,
+	}
+	m.server = httptest.NewServer(http.HandlerFunc(m.serveHTTP))
+	t.Cleanup(m.server.Close)
+	return m
+}
+
+func (m *mockPodServer) seedCard(path, raw string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.etagSeq++
+	m.cards[path] = storedCard{
+		raw:     raw,
+		etag:    fmt.Sprintf(`"etag-%d"`, m.etagSeq),
+		modTime: time.Now().UTC(),
+	}
+}
+
+func (m *mockPodServer) rawCard(path string) (string, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, ok := m.cards[path]
+	return c.raw, ok
+}
+
+func (m *mockPodServer) setNextError(status int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.nextStatusErr = status
+}
+
+func (m *mockPodServer) host() string {
+	u, _ := url.Parse(m.server.URL)
+	return u.Host
+}
+
+func (m *mockPodServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	m.requestCount.Add(1)
+
+	user, pass, ok := r.BasicAuth()
+	if !ok || user != testEmail || pass != testAppPassword {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+
+	m.mu.Lock()
+	if m.nextStatusErr != 0 {
+		code := m.nextStatusErr
+		m.nextStatusErr = 0
+		m.mu.Unlock()
+		w.WriteHeader(code)
+		return
+	}
+	m.mu.Unlock()
+
+	switch r.Method {
+	case "PROPFIND":
+		if r.URL.Path == testHomeSetPath {
+			m.handlePropFindHomeSet(w)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+
+	case "REPORT":
+		m.handleReportAddressBook(w, r.URL.Path)
+
+	case http.MethodGet:
+		m.mu.Lock()
+		c, exists := m.cards[r.URL.Path]
+		m.mu.Unlock()
+		if !exists {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/vcard; charset=utf-8")
+		w.Header().Set("ETag", c.etag)
+		w.Header().Set("Last-Modified", c.modTime.UTC().Format(http.TimeFormat))
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, c.raw)
+
+	case http.MethodPut:
+		m.writeCount.Add(1)
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		m.mu.Lock()
+		m.etagSeq++
+		etag := fmt.Sprintf(`"etag-%d"`, m.etagSeq)
+		m.cards[r.URL.Path] = storedCard{
+			raw:     string(body),
+			etag:    etag,
+			modTime: time.Now().UTC(),
+		}
+		m.mu.Unlock()
+		w.Header().Set("ETag", etag)
+		w.WriteHeader(http.StatusCreated)
+
+	case http.MethodDelete:
+		m.writeCount.Add(1)
+		m.mu.Lock()
+		_, exists := m.cards[r.URL.Path]
+		delete(m.cards, r.URL.Path)
+		m.mu.Unlock()
+		if !exists {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+func (m *mockPodServer) handlePropFindHomeSet(w http.ResponseWriter) {
+	m.mu.Lock()
+	books := append([]AddressBook(nil), m.books...)
+	m.mu.Unlock()
+
+	var b strings.Builder
+	b.WriteString(`<?xml version="1.0" encoding="utf-8"?>`)
+	b.WriteString(`<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">`)
+	// Include the home-set collection itself (not an addressbook) to ensure filtering works.
+	b.WriteString(`<D:response><D:href>` + testHomeSetPath + `</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`)
+	for _, book := range books {
+		b.WriteString(`<D:response>`)
+		b.WriteString(`<D:href>` + book.Path + `</D:href>`)
+		b.WriteString(`<D:propstat><D:prop>`)
+		b.WriteString(`<D:resourcetype><D:collection/><C:addressbook/></D:resourcetype>`)
+		b.WriteString(`<D:displayname>` + xmlEscape(book.Name) + `</D:displayname>`)
+		if book.Description != "" {
+			b.WriteString(`<C:addressbook-description>` + xmlEscape(book.Description) + `</C:addressbook-description>`)
+		}
+		if book.ReadOnly {
+			b.WriteString(`<D:current-user-privilege-set><D:privilege><D:read/></D:privilege></D:current-user-privilege-set>`)
+		}
+		b.WriteString(`</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>`)
+		b.WriteString(`</D:response>`)
+	}
+	b.WriteString(`</D:multistatus>`)
+
+	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+	w.WriteHeader(http.StatusMultiStatus)
+	_, _ = io.WriteString(w, b.String())
+}
+
+func (m *mockPodServer) handleReportAddressBook(w http.ResponseWriter, bookPath string) {
+	prefix := strings.TrimRight(bookPath, "/") + "/"
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	var b strings.Builder
+	b.WriteString(`<?xml version="1.0" encoding="utf-8"?>`)
+	b.WriteString(`<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">`)
+	for p, c := range m.cards {
+		if !strings.HasPrefix(p, prefix) {
+			continue
+		}
+		b.WriteString(`<D:response>`)
+		b.WriteString(`<D:href>` + xmlEscape(p) + `</D:href>`)
+		b.WriteString(`<D:propstat><D:prop>`)
+		b.WriteString(`<D:getetag>` + xmlEscape(c.etag) + `</D:getetag>`)
+		b.WriteString(`<D:getlastmodified>` + c.modTime.UTC().Format(http.TimeFormat) + `</D:getlastmodified>`)
+		b.WriteString(`<C:address-data>` + xmlEscape(c.raw) + `</C:address-data>`)
+		b.WriteString(`</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>`)
+		b.WriteString(`</D:response>`)
+	}
+	b.WriteString(`</D:multistatus>`)
+
+	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+	w.WriteHeader(http.StatusMultiStatus)
+	_, _ = io.WriteString(w, b.String())
+}
+
+type mockDiscoveryServer struct {
+	server *httptest.Server
+
+	mu            sync.RWMutex
+	targetPodURL  string
+	principalHits atomic.Int32
+	homeSetHits   atomic.Int32
+}
+
+func newMockDiscoveryServer(t *testing.T, initialPodURL string) *mockDiscoveryServer {
+	t.Helper()
+	d := &mockDiscoveryServer{targetPodURL: initialPodURL}
+	d.server = httptest.NewServer(http.HandlerFunc(d.serveHTTP))
+	t.Cleanup(d.server.Close)
+	return d
+}
+
+func (d *mockDiscoveryServer) setTargetPodURL(podURL string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.targetPodURL = podURL
+}
+
+func (d *mockDiscoveryServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	user, pass, ok := r.BasicAuth()
+	if !ok || user != testEmail || pass != testAppPassword {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	if r.Method != "PROPFIND" {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+
+	switch r.URL.Path {
+	case "/":
+		d.principalHits.Add(1)
+		w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+		w.WriteHeader(http.StatusMultiStatus)
+		_, _ = io.WriteString(w, `<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:">
+  <D:response>
+    <D:href>/</D:href>
+    <D:propstat>
+      <D:prop>
+        <D:current-user-principal>
+          <D:href>/123456789/principal/</D:href>
+        </D:current-user-principal>
+      </D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>`)
+
+	case "/123456789/principal/":
+		d.homeSetHits.Add(1)
+		d.mu.RLock()
+		podURL := strings.TrimRight(d.targetPodURL, "/")
+		d.mu.RUnlock()
+		w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+		w.WriteHeader(http.StatusMultiStatus)
+		_, _ = io.WriteString(w, fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">
+  <D:response>
+    <D:href>/123456789/principal/</D:href>
+    <D:propstat>
+      <D:prop>
+        <C:addressbook-home-set>
+          <D:href>%s%s</D:href>
+        </C:addressbook-home-set>
+      </D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>`, podURL, testHomeSetPath))
+
+	default:
+		w.WriteHeader(http.StatusNotFound)
+	}
+}
+
+func xmlEscape(s string) string {
+	var buf bytes.Buffer
+	_ = xml.EscapeText(&buf, []byte(s))
+	return buf.String()
+}
+
+func testConfig(discoveryURL string, readOnly bool) config.Config {
+	return config.Config{
+		Email:       testEmail,
+		AppPassword: testAppPassword,
+		CardDAVURL:  discoveryURL,
+		OpTimeout:   5 * time.Second,
+		ReadOnly:    readOnly,
+	}
+}
+
+func strPtr(s string) *string { return &s }
+
+func TestPodDiscoveryCachingAndRediscoveryOnError(t *testing.T) {
+	pod1 := newMockPodServer(t, []AddressBook{
+		{Path: testBookPath, Name: "Pod1 Contacts"},
+	})
+	pod2 := newMockPodServer(t, []AddressBook{
+		{Path: testBookPath, Name: "Pod2 Contacts"},
+	})
+	disc := newMockDiscoveryServer(t, pod1.server.URL)
+
+	svc := NewService(testConfig(disc.server.URL, false))
+	if svc.PodHost() != "" {
+		t.Fatalf("expected empty PodHost before lazy discovery, got %q", svc.PodHost())
+	}
+
+	ctx := context.Background()
+
+	// 1. First call discovers pod1.
+	books, err := svc.ListAddressBooks(ctx)
+	if err != nil {
+		t.Fatalf("first ListAddressBooks failed: %v", err)
+	}
+	if len(books) != 1 || books[0].Name != "Pod1 Contacts" {
+		t.Fatalf("unexpected books from pod1: %+v", books)
+	}
+	if svc.PodHost() != pod1.host() {
+		t.Fatalf("expected PodHost %q, got %q", pod1.host(), svc.PodHost())
+	}
+	if disc.principalHits.Load() != 1 || disc.homeSetHits.Load() != 1 {
+		t.Fatalf("expected 1 discovery round-trip, got principal=%d homeSet=%d",
+			disc.principalHits.Load(), disc.homeSetHits.Load())
+	}
+
+	// 2. Second call uses cached pod1 without re-hitting discovery server.
+	books, err = svc.ListAddressBooks(ctx)
+	if err != nil {
+		t.Fatalf("cached ListAddressBooks failed: %v", err)
+	}
+	if len(books) != 1 || books[0].Name != "Pod1 Contacts" {
+		t.Fatalf("unexpected cached books: %+v", books)
+	}
+	if disc.principalHits.Load() != 1 || disc.homeSetHits.Load() != 1 {
+		t.Fatalf("expected cached session (no new discovery hits), got principal=%d homeSet=%d",
+			disc.principalHits.Load(), disc.homeSetHits.Load())
+	}
+
+	// 3. Simulate pod1 returning 503 while discovery now routes to pod2.
+	pod1.setNextError(http.StatusServiceUnavailable)
+	disc.setTargetPodURL(pod2.server.URL)
+
+	books, err = svc.ListAddressBooks(ctx)
+	if err != nil {
+		t.Fatalf("ListAddressBooks after pod migration failed: %v", err)
+	}
+	if len(books) != 1 || books[0].Name != "Pod2 Contacts" {
+		t.Fatalf("expected books from pod2 after re-discovery, got %+v", books)
+	}
+	if svc.PodHost() != pod2.host() {
+		t.Fatalf("expected updated PodHost %q, got %q", pod2.host(), svc.PodHost())
+	}
+	if disc.principalHits.Load() != 2 || disc.homeSetHits.Load() != 2 {
+		t.Fatalf("expected 2 discovery round-trips after reset, got principal=%d homeSet=%d",
+			disc.principalHits.Load(), disc.homeSetHits.Load())
+	}
+
+	// 4. Verify 401 on cached pod also triggers one-time re-discovery.
+	pod2.setNextError(http.StatusUnauthorized)
+	books, err = svc.ListAddressBooks(ctx)
+	if err != nil {
+		t.Fatalf("ListAddressBooks after 401 retry failed: %v", err)
+	}
+	if len(books) != 1 || books[0].Name != "Pod2 Contacts" {
+		t.Fatalf("unexpected books after 401 retry: %+v", books)
+	}
+	if disc.principalHits.Load() != 3 {
+		t.Fatalf("expected 3rd discovery round-trip on 401, got %d", disc.principalHits.Load())
+	}
+}
+
+func TestCreateContactVCard30(t *testing.T) {
+	pod := newMockPodServer(t, nil)
+	disc := newMockDiscoveryServer(t, pod.server.URL)
+	svc := NewService(testConfig(disc.server.URL, false))
+
+	ctx := context.Background()
+	created, err := svc.CreateContact(ctx, CreateContactRequest{
+		GivenName:    "Jane",
+		FamilyName:   "Doe",
+		Organization: "Acme Corp",
+		Title:        "Principal Engineer",
+		Emails: []LabeledValue{
+			{Type: "work", Value: "jane@acme.example"},
+		},
+		Phones: []LabeledValue{
+			{Type: "cell", Value: "(555) 123-4567"},
+		},
+		Addresses: []PostalAddress{
+			{Type: "work", Street: "123 Main St", City: "Cupertino", Region: "CA", PostalCode: "95014", Country: "USA"},
+		},
+		Birthday: "1990-05-15",
+		URLs:     []string{"https://acme.example/jane"},
+		Note:     "Met at conference",
+	})
+	if err != nil {
+		t.Fatalf("CreateContact failed: %v", err)
+	}
+
+	if created.UID == "" {
+		t.Fatal("expected generated UID")
+	}
+	if created.FullName != "Jane Doe" {
+		t.Fatalf("expected computed FullName 'Jane Doe', got %q", created.FullName)
+	}
+	if !strings.HasPrefix(created.ContactPath, testBookPath) || !strings.HasSuffix(created.ContactPath, created.UID+".vcf") {
+		t.Fatalf("unexpected ContactPath %q", created.ContactPath)
+	}
+
+	raw, ok := pod.rawCard(created.ContactPath)
+	if !ok {
+		t.Fatalf("contact not stored at %q", created.ContactPath)
+	}
+
+	// Verify raw vCard 3.0 compliance required by iCloud CardDAV.
+	for _, mustContain := range []string{
+		"BEGIN:VCARD",
+		"VERSION:3.0",
+		"PRODID:-//icloud-mcp//EN",
+		"UID:" + created.UID,
+		"FN:Jane Doe",
+		"N:Doe;Jane;;;",
+		"ORG:Acme Corp",
+		"TITLE:Principal Engineer",
+		"BDAY:1990-05-15",
+		"NOTE:Met at conference",
+		"REV:",
+		"END:VCARD",
+	} {
+		if !strings.Contains(raw, mustContain) {
+			t.Errorf("stored vCard missing %q:\n%s", mustContain, raw)
+		}
+	}
+
+	// Verify round-trip decoding with go-vcard.
+	decoded, err := vcard.NewDecoder(strings.NewReader(raw)).Decode()
+	if err != nil {
+		t.Fatalf("decode stored vCard: %v", err)
+	}
+	if decoded.Value(vcard.FieldVersion) != "3.0" {
+		t.Errorf("expected VERSION 3.0, got %q", decoded.Value(vcard.FieldVersion))
+	}
+	if decoded.Value(vcard.FieldFormattedName) != "Jane Doe" {
+		t.Errorf("expected FN 'Jane Doe', got %q", decoded.Value(vcard.FieldFormattedName))
+	}
+	if n := decoded.Name(); n == nil || n.GivenName != "Jane" || n.FamilyName != "Doe" {
+		t.Errorf("unexpected decoded N: %+v", n)
+	}
+
+	// Also verify org-only contact still emits BOTH FN and structured N:;;;;.
+	orgOnly, err := svc.CreateContact(ctx, CreateContactRequest{
+		Organization: "Cloud Widgets LLC",
+	})
+	if err != nil {
+		t.Fatalf("CreateContact (org-only) failed: %v", err)
+	}
+	orgRaw, ok := pod.rawCard(orgOnly.ContactPath)
+	if !ok {
+		t.Fatalf("org-only contact not stored")
+	}
+	if !strings.Contains(orgRaw, "FN:Cloud Widgets LLC") || !strings.Contains(orgRaw, "N:;;;;") {
+		t.Fatalf("expected FN and empty structured N:;;;; in org-only vCard:\n%s", orgRaw)
+	}
+}
+
+func TestSearchContactsCaseInsensitiveAndPhoneNormalized(t *testing.T) {
+	pod := newMockPodServer(t, nil)
+	pod.seedCard(testBookPath+"u1.vcf", strings.Join([]string{
+		"BEGIN:VCARD",
+		"VERSION:3.0",
+		"UID:u1",
+		"N:Zebra;Zoe;;;",
+		"FN:Zoe Zebra",
+		"NICKNAME:Zed",
+		"ORG:Beta Labs",
+		"EMAIL;TYPE=WORK:zoe@betalabs.example",
+		"TEL;TYPE=CELL:(555) 123-4567",
+		"NOTE:Likes espresso",
+		"END:VCARD",
+	}, "\r\n")+"\r\n")
+
+	pod.seedCard(testBookPath+"u2.vcf", strings.Join([]string{
+		"BEGIN:VCARD",
+		"VERSION:3.0",
+		"UID:u2",
+		"N:Alpha;Alice;;;",
+		"FN:Alice Alpha",
+		"ORG:Acme Corp",
+		"EMAIL;TYPE=HOME:alice@example.com",
+		"TEL;TYPE=WORK:+1 (800) 555-0199",
+		"NOTE:Project sponsor",
+		"END:VCARD",
+	}, "\r\n")+"\r\n")
+
+	pod.seedCard(testBookPath+"u3.vcf", strings.Join([]string{
+		"BEGIN:VCARD",
+		"VERSION:3.0",
+		"UID:u3",
+		"N:Middle;Morgan;;;",
+		"FN:Morgan Middle",
+		"EMAIL;TYPE=WORK:morgan@example.com",
+		"TEL;TYPE=HOME:212-555-0000",
+		"END:VCARD",
+	}, "\r\n")+"\r\n")
+
+	disc := newMockDiscoveryServer(t, pod.server.URL)
+	svc := NewService(testConfig(disc.server.URL, false))
+	ctx := context.Background()
+
+	// 1. Phone-digits-normalized search: "(555) 123-4567" matches "5551234567".
+	res, err := svc.SearchContacts(ctx, SearchContactsRequest{Query: "5551234567"})
+	if err != nil {
+		t.Fatalf("phone digits search failed: %v", err)
+	}
+	if len(res) != 1 || res[0].UID != "u1" {
+		t.Fatalf("expected u1 for phone query '5551234567', got %+v", res)
+	}
+
+	// 2. Formatted phone query matches international format too.
+	res, err = svc.SearchContacts(ctx, SearchContactsRequest{Query: "800-555-0199"})
+	if err != nil {
+		t.Fatalf("formatted phone search failed: %v", err)
+	}
+	if len(res) != 1 || res[0].UID != "u2" {
+		t.Fatalf("expected u2 for phone query '800-555-0199', got %+v", res)
+	}
+
+	// 3. Case-insensitive matching across EMAIL, ORG, NICKNAME, NOTE.
+	for _, tc := range []struct {
+		query   string
+		wantUID string
+	}{
+		{"ALICE@EXAMPLE.COM", "u2"},
+		{"beta labs", "u1"},
+		{"zed", "u1"},
+		{"ESPRESSO", "u1"},
+		{"sponsor", "u2"},
+	} {
+		res, err := svc.SearchContacts(ctx, SearchContactsRequest{Query: tc.query})
+		if err != nil {
+			t.Fatalf("search %q failed: %v", tc.query, err)
+		}
+		if len(res) != 1 || res[0].UID != tc.wantUID {
+			t.Errorf("search %q: expected UID %q, got %+v", tc.query, tc.wantUID, res)
+		}
+	}
+
+	// 4. Alphanumeric query with a digit should NOT spuriously match phone numbers.
+	res, err = svc.SearchContacts(ctx, SearchContactsRequest{Query: "nobody5"})
+	if err != nil {
+		t.Fatalf("alphanumeric search failed: %v", err)
+	}
+	if len(res) != 0 {
+		t.Fatalf("expected 0 matches for 'nobody5', got %+v", res)
+	}
+
+	// 5. Empty query returns all sorted deterministically by FullName, respecting Limit.
+	res, err = svc.SearchContacts(ctx, SearchContactsRequest{Limit: 2})
+	if err != nil {
+		t.Fatalf("empty search failed: %v", err)
+	}
+	if len(res) != 2 || res[0].FullName != "Alice Alpha" || res[1].FullName != "Morgan Middle" {
+		t.Fatalf("expected deterministic alphabetical top 2 [Alice Alpha, Morgan Middle], got %+v", res)
+	}
+}
+
+func TestGetContactByPathAndUID(t *testing.T) {
+	pod := newMockPodServer(t, nil)
+	contactPath := testBookPath + "uid-lookup.vcf"
+	pod.seedCard(contactPath, strings.Join([]string{
+		"BEGIN:VCARD",
+		"VERSION:3.0",
+		"UID:uid-lookup-123",
+		"N:Hopper;Grace;;;",
+		"FN:Grace Hopper",
+		"item1.EMAIL;TYPE=INTERNET;TYPE=pref:grace@navy.mil",
+		"item1.X-ABLabel:Command",
+		"END:VCARD",
+	}, "\r\n")+"\r\n")
+
+	disc := newMockDiscoveryServer(t, pod.server.URL)
+	svc := NewService(testConfig(disc.server.URL, false))
+	ctx := context.Background()
+
+	// By direct path.
+	byPath, err := svc.GetContact(ctx, GetContactRequest{ContactPath: contactPath})
+	if err != nil {
+		t.Fatalf("GetContact by path failed: %v", err)
+	}
+	if byPath.FullName != "Grace Hopper" || byPath.UID != "uid-lookup-123" {
+		t.Fatalf("unexpected contact by path: %+v", byPath)
+	}
+	if len(byPath.Emails) != 1 || byPath.Emails[0].Label != "Command" {
+		t.Fatalf("expected Apple X-ABLabel 'Command' on email, got %+v", byPath.Emails)
+	}
+
+	// By UID lookup.
+	byUID, err := svc.GetContact(ctx, GetContactRequest{UID: "uid-lookup-123"})
+	if err != nil {
+		t.Fatalf("GetContact by UID failed: %v", err)
+	}
+	if byUID.ContactPath != contactPath || byUID.FullName != "Grace Hopper" {
+		t.Fatalf("unexpected contact by UID: %+v", byUID)
+	}
+}
+
+func TestUpdateContactNonDestructivePreservesPhotoAndXABLabel(t *testing.T) {
+	pod := newMockPodServer(t, nil)
+	contactPath := testBookPath + "ada.vcf"
+	const photoB64 = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8U"
+
+	pod.seedCard(contactPath, strings.Join([]string{
+		"BEGIN:VCARD",
+		"VERSION:3.0",
+		"PRODID:-//Apple Inc.//iCloud Web Address Book 2400//EN",
+		"UID:ada-uid-001",
+		"REV:20250101T000000Z",
+		"N:Lovelace;Ada;;;",
+		"FN:Ada Lovelace",
+		"ORG:Analytical Engine",
+		"TITLE:Mathematician",
+		"item1.EMAIL;TYPE=INTERNET;TYPE=pref:ada@lovelace.example",
+		"item1.X-ABLabel:Research",
+		"URL:https://old.example",
+		"PHOTO;ENCODING=b;TYPE=JPEG:" + photoB64,
+		"X-ABUID:APPLE-CUSTOM-ABUID-999",
+		"NOTE:Original note",
+		"END:VCARD",
+	}, "\r\n")+"\r\n")
+
+	disc := newMockDiscoveryServer(t, pod.server.URL)
+	svc := NewService(testConfig(disc.server.URL, false))
+	ctx := context.Background()
+
+	// Update FamilyName, Title, Note, and explicitly clear URLs with non-nil empty slice,
+	// while leaving Emails (nil), PHOTO, UID, and Apple X-AB* untouched.
+	updated, err := svc.UpdateContact(ctx, UpdateContactRequest{
+		ContactPath: contactPath,
+		FamilyName:  strPtr("King"),
+		Title:       strPtr("Countess of Lovelace"),
+		Note:        strPtr("Updated note"),
+		URLs:        []string{}, // non-nil empty slice => clear URLs
+	})
+	if err != nil {
+		t.Fatalf("UpdateContact failed: %v", err)
+	}
+
+	if updated.FullName != "Ada King" {
+		t.Fatalf("expected FN recomputed to 'Ada King', got %q", updated.FullName)
+	}
+	if updated.Title != "Countess of Lovelace" || updated.Note != "Updated note" {
+		t.Fatalf("unexpected updated scalar fields: %+v", updated)
+	}
+	if !updated.HasPhoto {
+		t.Fatal("expected HasPhoto to remain true")
+	}
+	if len(updated.URLs) != 0 {
+		t.Fatalf("expected URLs to be cleared by empty slice, got %v", updated.URLs)
+	}
+	if len(updated.Emails) != 1 || updated.Emails[0].Value != "ada@lovelace.example" || updated.Emails[0].Label != "Research" {
+		t.Fatalf("expected untouched email + X-ABLabel to survive, got %+v", updated.Emails)
+	}
+	if updated.Revision == "20250101T000000Z" || updated.Revision == "" {
+		t.Fatalf("expected REV to be refreshed, got %q", updated.Revision)
+	}
+
+	// Inspect raw stored vCard bytes directly.
+	raw, ok := pod.rawCard(contactPath)
+	if !ok {
+		t.Fatal("updated contact missing from store")
+	}
+	for _, mustKeep := range []string{
+		"VERSION:3.0",
+		"UID:ada-uid-001",
+		"FN:Ada King",
+		"N:King;Ada;;;",
+		"PHOTO;ENCODING=b;TYPE=JPEG:" + photoB64,
+		"item1.EMAIL;",
+		"item1.X-ABLABEL:Research",
+		"X-ABUID:APPLE-CUSTOM-ABUID-999",
+		"ORG:Analytical Engine",
+		"TITLE:Countess of Lovelace",
+		"NOTE:Updated note",
+	} {
+		if !strings.Contains(raw, mustKeep) {
+			t.Errorf("updated raw vCard missing %q:\n%s", mustKeep, raw)
+		}
+	}
+	if strings.Contains(raw, "https://old.example") {
+		t.Errorf("expected old URL to be cleared:\n%s", raw)
+	}
+}
+
+func TestDeleteContactRoundTrip(t *testing.T) {
+	pod := newMockPodServer(t, nil)
+	disc := newMockDiscoveryServer(t, pod.server.URL)
+	svc := NewService(testConfig(disc.server.URL, false))
+	ctx := context.Background()
+
+	created, err := svc.CreateContact(ctx, CreateContactRequest{
+		GivenName:  "Temp",
+		FamilyName: "Contact",
+	})
+	if err != nil {
+		t.Fatalf("CreateContact failed: %v", err)
+	}
+
+	if _, err := svc.GetContact(ctx, GetContactRequest{ContactPath: created.ContactPath}); err != nil {
+		t.Fatalf("GetContact before delete failed: %v", err)
+	}
+
+	if err := svc.DeleteContact(ctx, created.ContactPath); err != nil {
+		t.Fatalf("DeleteContact failed: %v", err)
+	}
+
+	if _, err := svc.GetContact(ctx, GetContactRequest{ContactPath: created.ContactPath}); err == nil {
+		t.Fatal("expected GetContact after delete to fail with 404")
+	}
+}
+
+func TestReadOnlyBlocksWrites(t *testing.T) {
+	pod := newMockPodServer(t, nil)
+	contactPath := testBookPath + "ro.vcf"
+	pod.seedCard(contactPath, "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:ro-1\r\nN:Read;Only;;;\r\nFN:Only Read\r\nEND:VCARD\r\n")
+
+	disc := newMockDiscoveryServer(t, pod.server.URL)
+	svc := NewService(testConfig(disc.server.URL, true))
+	ctx := context.Background()
+
+	// Read operations still work.
+	if _, err := svc.ListAddressBooks(ctx); err != nil {
+		t.Fatalf("ListAddressBooks should succeed in read-only mode: %v", err)
+	}
+	if _, err := svc.SearchContacts(ctx, SearchContactsRequest{Query: "Only"}); err != nil {
+		t.Fatalf("SearchContacts should succeed in read-only mode: %v", err)
+	}
+	if _, err := svc.GetContact(ctx, GetContactRequest{ContactPath: contactPath}); err != nil {
+		t.Fatalf("GetContact should succeed in read-only mode: %v", err)
+	}
+
+	// Write operations must be blocked with ErrReadOnly without hitting the server.
+	if _, err := svc.CreateContact(ctx, CreateContactRequest{FullName: "Blocked"}); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("expected ErrReadOnly on CreateContact, got %v", err)
+	}
+	if _, err := svc.UpdateContact(ctx, UpdateContactRequest{ContactPath: contactPath, Note: strPtr("Blocked")}); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("expected ErrReadOnly on UpdateContact, got %v", err)
+	}
+	if err := svc.DeleteContact(ctx, contactPath); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("expected ErrReadOnly on DeleteContact, got %v", err)
+	}
+	if pod.writeCount.Load() != 0 {
+		t.Fatalf("expected 0 write HTTP calls in read-only mode, got %d", pod.writeCount.Load())
+	}
+}
