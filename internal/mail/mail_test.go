@@ -151,14 +151,14 @@ type mockSMTPMessage struct {
 
 // mockSMTPServer is a minimal STARTTLS + AUTH PLAIN SMTP test server.
 type mockSMTPServer struct {
-	host        string
-	port        int
-	tlsConfig   *tls.Config
-	mu          sync.Mutex
-	messages    []mockSMTPMessage
-	authCount   int
-	rejectAuth  bool
-	ln          net.Listener
+	host       string
+	port       int
+	tlsConfig  *tls.Config
+	mu         sync.Mutex
+	messages   []mockSMTPMessage
+	authCount  int
+	rejectAuth bool
+	ln         net.Listener
 }
 
 func startMockSMTPServer(t *testing.T) *mockSMTPServer {

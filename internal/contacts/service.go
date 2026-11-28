@@ -246,9 +246,9 @@ func extractHTTPStatusCode(err error) (int, bool) {
 }
 
 // discoveryHTTPClient wraps an *http.Client during CardDAV bootstrap so we can:
-// 1. Observe cross-host HTTP redirects (via resp.Request.URL).
-// 2. Capture full <addressbook-home-set><href> and <current-user-principal><href>
-//    URLs from WebDAV XML responses before go-webdav strips scheme/host via Href.Path.
+//  1. Observe cross-host HTTP redirects (via resp.Request.URL).
+//  2. Capture full <addressbook-home-set><href> and <current-user-principal><href>
+//     URLs from WebDAV XML responses before go-webdav strips scheme/host via Href.Path.
 type discoveryHTTPClient struct {
 	base          *http.Client
 	lastRespURL   *url.URL
