@@ -80,26 +80,17 @@ docker compose down                          # Stop & remove container
 
 ## MCP Client Configuration
 
-### Hermes Agent (`~/.hermes/config.yaml` + `~/.hermes/.env`)
+### Hermes Agent (Recommended: `hermes mcp add` CLI)
 
-Add your Bearer token to `~/.hermes/.env` (Hermes never needs your Apple App-Specific Password):
-```env
-ICLOUD_MCP_TOKEN=<same value as MCP_AUTH_TOKEN>
+Register the Streamable HTTP server via the Hermes CLI (Hermes never needs your Apple App-Specific Password — only your `MCP_AUTH_TOKEN`):
+
+```bash
+hermes mcp add icloud --url http://127.0.0.1:18420/mcp --auth header
 ```
 
-Add the Streamable HTTP server under `mcp_servers` in `~/.hermes/config.yaml`:
-```yaml
-mcp_servers:
-  icloud:
-    url: "http://127.0.0.1:18420/mcp"
-    headers:
-      Authorization: "Bearer ${ICLOUD_MCP_TOKEN}"
-    enabled: true
-    timeout: 120
-    connect_timeout: 30
-```
+Hermes stores the Bearer token in `~/.hermes/.env` as `MCP_ICLOUD_API_KEY` and writes the matching `${MCP_ICLOUD_API_KEY}` header template into `~/.hermes/config.yaml`.
 
-Verify from the Hermes CLI (or run `/reload-mcp` in an active Hermes session):
+Verify the connection (and run `/reload-mcp` in an active Hermes session to pick up all 21 tools):
 ```bash
 hermes mcp test icloud
 ```
