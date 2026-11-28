@@ -16,7 +16,7 @@ FROM gcr.io/distroless/static-debian12:nonroot
 
 COPY --from=builder /out/icloud-mcp /icloud-mcp
 
-EXPOSE 8080
+EXPOSE 18420
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
   CMD ["/icloud-mcp", "--healthcheck"]

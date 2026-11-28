@@ -13,7 +13,9 @@ import (
 )
 
 const (
-	DefaultHTTPAddr   = "127.0.0.1:8080"
+	DefaultBindHost   = "127.0.0.1"
+	DefaultPort       = 18420
+	DefaultHTTPAddr   = "127.0.0.1:18420"
 	DefaultIMAPAddr   = "imap.mail.me.com:993"
 	DefaultSMTPHost   = "smtp.mail.me.com"
 	DefaultSMTPPort   = 587
@@ -29,6 +31,8 @@ type Config struct {
 	FromEmail   string
 	FromName    string
 
+	BindHost  string
+	Port      int
 	HTTPAddr  string
 	AuthToken string
 	Stateless bool
@@ -70,7 +74,8 @@ func LoadFromEnv() (Config, error) {
 		AppPassword: strings.TrimSpace(os.Getenv("ICLOUD_APP_PASSWORD")),
 		FromEmail:   strings.TrimSpace(os.Getenv("ICLOUD_FROM_EMAIL")),
 		FromName:    strings.TrimSpace(os.Getenv("ICLOUD_FROM_NAME")),
-		HTTPAddr:    envOrDefault("MCP_HTTP_ADDR", DefaultHTTPAddr),
+		BindHost:    envOrDefault("MCP_BIND_HOST", DefaultBindHost),
+		Port:        DefaultPort,
 		AuthToken:   strings.TrimSpace(os.Getenv("MCP_AUTH_TOKEN")),
 		IMAPAddr:    envOrDefault("ICLOUD_IMAP_ADDR", DefaultIMAPAddr),
 		SMTPHost:    envOrDefault("ICLOUD_SMTP_HOST", DefaultSMTPHost),
@@ -78,6 +83,32 @@ func LoadFromEnv() (Config, error) {
 		CalDAVURL:   envOrDefault("ICLOUD_CALDAV_URL", DefaultCalDAVURL),
 		CardDAVURL:  envOrDefault("ICLOUD_CARDDAV_URL", DefaultCardDAVURL),
 		OpTimeout:   DefaultOpTimeout,
+	}
+
+	rawMCPPort := strings.TrimSpace(os.Getenv("MCP_PORT"))
+	rawBindHost := strings.TrimSpace(os.Getenv("MCP_BIND_HOST"))
+	rawHTTPAddr := strings.TrimSpace(os.Getenv("MCP_HTTP_ADDR"))
+
+	if rawMCPPort != "" {
+		port, err := strconv.Atoi(rawMCPPort)
+		if err != nil || port < 1 || port > 65535 {
+			return Config{}, fmt.Errorf("invalid MCP_PORT %q: must be 1-65535", rawMCPPort)
+		}
+		cfg.Port = port
+	}
+
+	if rawMCPPort == "" && rawBindHost == "" && rawHTTPAddr != "" {
+		cfg.HTTPAddr = rawHTTPAddr
+		if h, p, err := net.SplitHostPort(rawHTTPAddr); err == nil {
+			if h != "" {
+				cfg.BindHost = strings.Trim(h, "[]")
+			}
+			if parsedPort, perr := strconv.Atoi(p); perr == nil && parsedPort >= 1 && parsedPort <= 65535 {
+				cfg.Port = parsedPort
+			}
+		}
+	} else {
+		cfg.HTTPAddr = net.JoinHostPort(cfg.BindHost, strconv.Itoa(cfg.Port))
 	}
 
 	if cfg.Email == "" {
@@ -144,7 +175,7 @@ func IsLoopbackAddr(addr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// HealthcheckURL builds the local /healthz URL corresponding to MCP_HTTP_ADDR.
+// HealthcheckURL builds the local /healthz URL corresponding to addr.
 func HealthcheckURL(addr string) string {
 	addr = strings.TrimSpace(addr)
 	if addr == "" {
@@ -152,13 +183,29 @@ func HealthcheckURL(addr string) string {
 	}
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		return "http://127.0.0.1:8080/healthz"
+		return fmt.Sprintf("http://127.0.0.1:%d/healthz", DefaultPort)
 	}
 	host = strings.TrimSpace(strings.Trim(host, "[]"))
 	if host == "" || host == "0.0.0.0" || host == "::" {
 		host = "127.0.0.1"
 	}
 	return fmt.Sprintf("http://%s/healthz", net.JoinHostPort(host, port))
+}
+
+// HealthcheckAddrFromEnv resolves the local listen address for --healthcheck using
+// MCP_PORT (the single source of truth), falling back to legacy MCP_HTTP_ADDR or DefaultHTTPAddr.
+func HealthcheckAddrFromEnv() string {
+	rawPort := strings.TrimSpace(os.Getenv("MCP_PORT"))
+	rawBind := strings.TrimSpace(os.Getenv("MCP_BIND_HOST"))
+	rawAddr := strings.TrimSpace(os.Getenv("MCP_HTTP_ADDR"))
+
+	if rawPort != "" {
+		return net.JoinHostPort("127.0.0.1", rawPort)
+	}
+	if rawBind == "" && rawAddr != "" {
+		return rawAddr
+	}
+	return DefaultHTTPAddr
 }
 
 func envOrDefault(key, fallback string) string {

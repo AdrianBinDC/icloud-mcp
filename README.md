@@ -49,7 +49,7 @@ Expected output:
 
 ### 4. Start the Server
 ```bash
-# Docker (always-on, hardened, loopback-only on host 127.0.0.1:8080)
+# Docker (always-on, hardened, loopback-only on host 127.0.0.1:${MCP_PORT:-18420})
 docker compose up -d
 
 # Or bare-metal
@@ -58,7 +58,7 @@ docker compose up -d
 
 Verify health:
 ```bash
-curl -s http://127.0.0.1:8080/healthz
+curl -s http://127.0.0.1:18420/healthz
 # {"status":"ok","version":"0.1.0"}
 ```
 
@@ -66,7 +66,7 @@ curl -s http://127.0.0.1:8080/healthz
 
 ## Docker Deployment
 
-The included [Dockerfile](Dockerfile) builds a static `CGO_ENABLED=0` binary (with embedded IANA `time/tzdata`) into `gcr.io/distroless/static-debian12:nonroot` (no shell, non-root UID `65532`, Mozilla CA certs included). [compose.yaml](compose.yaml) runs it with `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, and publishes strictly on `127.0.0.1:8080:8080`.
+The included [Dockerfile](Dockerfile) builds a static `CGO_ENABLED=0` binary (with embedded IANA `time/tzdata`) into `gcr.io/distroless/static-debian12:nonroot` (no shell, non-root UID `65532`, Mozilla CA certs included). [compose.yaml](compose.yaml) runs it with `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, and uses `MCP_PORT` (default `18420`) as the single source of truth for container, host (`127.0.0.1:${MCP_PORT}:${MCP_PORT}`), and `--healthcheck`.
 
 ```bash
 docker compose run --rm icloud-mcp --check   # Test all 4 iCloud services
@@ -91,7 +91,7 @@ Add the Streamable HTTP server under `mcp_servers` in `~/.hermes/config.yaml`:
 ```yaml
 mcp_servers:
   icloud:
-    url: "http://127.0.0.1:8080/mcp"
+    url: "http://127.0.0.1:18420/mcp"
     headers:
       Authorization: "Bearer ${ICLOUD_MCP_TOKEN}"
     enabled: true
@@ -109,7 +109,7 @@ hermes mcp test icloud
 {
   "mcpServers": {
     "icloud": {
-      "url": "http://127.0.0.1:8080/mcp",
+      "url": "http://127.0.0.1:18420/mcp",
       "headers": {
         "Authorization": "Bearer <MCP_AUTH_TOKEN>"
       }
@@ -161,7 +161,8 @@ journalctl --user -u icloud-mcp -f
 | `ICLOUD_APP_PASSWORD` | Yes | — | Apple App-Specific Password |
 | `ICLOUD_FROM_EMAIL` | No | `ICLOUD_EMAIL` | Sender address (`@icloud.com`, `@me.com`, or Custom Domain alias) |
 | `ICLOUD_FROM_NAME` | No | `""` | Display name for outgoing mail/drafts |
-| `MCP_HTTP_ADDR` | No | `127.0.0.1:8080` | HTTP listen address (`compose.yaml` overrides to `:8080` inside Docker) |
+| `MCP_PORT` | No | `18420` | Single source of truth for the HTTP port across Go, Docker, and `--healthcheck` |
+| `MCP_BIND_HOST` | No | `127.0.0.1` | Bind host (`compose.yaml` overrides to `0.0.0.0` inside Docker while publishing `127.0.0.1` only) |
 | `MCP_AUTH_TOKEN` | No | `""` | Bearer token required on `/mcp` when set |
 | `MCP_STATELESS` | No | `false` | Enables stateless Streamable HTTP mode |
 | `ICLOUD_READ_ONLY` | No | `false` | When `true`, blocks all mutating tools across Mail, Calendar, and Contacts |

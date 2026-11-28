@@ -14,6 +14,8 @@ func clearConfigEnv(t *testing.T) {
 		"ICLOUD_APP_PASSWORD",
 		"ICLOUD_FROM_EMAIL",
 		"ICLOUD_FROM_NAME",
+		"MCP_PORT",
+		"MCP_BIND_HOST",
 		"MCP_HTTP_ADDR",
 		"MCP_AUTH_TOKEN",
 		"MCP_STATELESS",
@@ -175,7 +177,7 @@ func TestIsLoopbackAddrAndHealthcheckURL(t *testing.T) {
 	}
 
 	urlCases := map[string]string{
-		"":               "http://127.0.0.1:8080/healthz",
+		"":               "http://127.0.0.1:18420/healthz",
 		":8080":          "http://127.0.0.1:8080/healthz",
 		"0.0.0.0:9090":   "http://127.0.0.1:9090/healthz",
 		"[::]:8081":      "http://127.0.0.1:8081/healthz",
@@ -186,4 +188,58 @@ func TestIsLoopbackAddrAndHealthcheckURL(t *testing.T) {
 			t.Errorf("HealthcheckURL(%q) = %q, want %q", addr, got, want)
 		}
 	}
+}
+
+func TestMCPPortSingleSourceOfTruth(t *testing.T) {
+	t.Run("MCP_PORT overrides legacy MCP_HTTP_ADDR and pairs with MCP_BIND_HOST", func(t *testing.T) {
+		clearConfigEnv(t)
+		t.Setenv("ICLOUD_EMAIL", "alice@icloud.com")
+		t.Setenv("ICLOUD_APP_PASSWORD", "secret")
+		t.Setenv("MCP_HTTP_ADDR", "127.0.0.1:8080")
+		t.Setenv("MCP_BIND_HOST", "0.0.0.0")
+		t.Setenv("MCP_PORT", "19420")
+
+		cfg, err := LoadFromEnv()
+		if err != nil {
+			t.Fatalf("LoadFromEnv() error: %v", err)
+		}
+		if cfg.Port != 19420 {
+			t.Errorf("Port = %d, want 19420", cfg.Port)
+		}
+		if cfg.HTTPAddr != "0.0.0.0:19420" {
+			t.Errorf("HTTPAddr = %q, want 0.0.0.0:19420", cfg.HTTPAddr)
+		}
+		if got := HealthcheckURL(HealthcheckAddrFromEnv()); got != "http://127.0.0.1:19420/healthz" {
+			t.Errorf("HealthcheckURL = %q, want http://127.0.0.1:19420/healthz", got)
+		}
+	})
+
+	t.Run("MCP_BIND_HOST with default MCP_PORT ignores legacy MCP_HTTP_ADDR in Docker", func(t *testing.T) {
+		clearConfigEnv(t)
+		t.Setenv("ICLOUD_EMAIL", "alice@icloud.com")
+		t.Setenv("ICLOUD_APP_PASSWORD", "secret")
+		t.Setenv("MCP_HTTP_ADDR", "127.0.0.1:8080")
+		t.Setenv("MCP_BIND_HOST", "0.0.0.0")
+
+		cfg, err := LoadFromEnv()
+		if err != nil {
+			t.Fatalf("LoadFromEnv() error: %v", err)
+		}
+		if cfg.HTTPAddr != "0.0.0.0:18420" {
+			t.Errorf("HTTPAddr = %q, want 0.0.0.0:18420", cfg.HTTPAddr)
+		}
+		if got := HealthcheckURL(HealthcheckAddrFromEnv()); got != "http://127.0.0.1:18420/healthz" {
+			t.Errorf("HealthcheckURL = %q, want http://127.0.0.1:18420/healthz", got)
+		}
+	})
+
+	t.Run("invalid MCP_PORT rejected", func(t *testing.T) {
+		clearConfigEnv(t)
+		t.Setenv("ICLOUD_EMAIL", "alice@icloud.com")
+		t.Setenv("ICLOUD_APP_PASSWORD", "secret")
+		t.Setenv("MCP_PORT", "99999")
+		if _, err := LoadFromEnv(); err == nil {
+			t.Fatal("expected error for invalid MCP_PORT")
+		}
+	})
 }

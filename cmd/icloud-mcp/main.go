@@ -33,7 +33,7 @@ func main() {
 	}
 
 	if *healthcheckFlag {
-		addr := os.Getenv("MCP_HTTP_ADDR")
+		addr := config.HealthcheckAddrFromEnv()
 		if err := runHealthcheck(context.Background(), addr); err != nil {
 			fmt.Fprintf(os.Stderr, "healthcheck failed: %v\n", err)
 			os.Exit(1)
