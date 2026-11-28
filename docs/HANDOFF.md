@@ -115,7 +115,7 @@ Load configuration from environment variables, calling `_ = godotenv.Load()` at 
 | `ICLOUD_FROM_NAME` | No | `""` | Optional display name for outgoing `From` header |
 | `MCP_HTTP_ADDR` | No | `127.0.0.1:8080` | Listen address (safe loopback default for bare-metal; `compose.yaml` overrides to `:8080` inside Docker) |
 | `MCP_AUTH_TOKEN` | No | `""` | If non-empty, requests to `/mcp` must supply `Authorization: Bearer <token>` |
-| `MCP_STATELESS` | No | `false` | Passed to `mcp.StreamableHTTPOptions{Stateless: ...}` |
+| `MCP_STATELESS` | No | `true` | Passed to `mcp.StreamableHTTPOptions{Stateless: ...}` (transparent across restarts) |
 | `ICLOUD_READ_ONLY` | No | `false` | Hard server-side kill-switch: when `true`, blocks all write/mutating tools across Mail, Calendar, and Contacts |
 | `ICLOUD_DISABLE_SEND` | No | `false` | Hard server-side kill-switch: when `true`, blocks `mail_send_message` and `mailto:` unsubscribe sends while still allowing drafts/calendar/contacts writes |
 | `ICLOUD_IMAP_ADDR` | No | `imap.mail.me.com:993` | IMAP TLS host:port |

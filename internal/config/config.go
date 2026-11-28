@@ -122,7 +122,7 @@ func LoadFromEnv() (Config, error) {
 	}
 
 	var err error
-	if cfg.Stateless, err = parseBoolEnv("MCP_STATELESS", false); err != nil {
+	if cfg.Stateless, err = parseBoolEnv("MCP_STATELESS", true); err != nil {
 		return Config{}, err
 	}
 	if cfg.ReadOnly, err = parseBoolEnv("ICLOUD_READ_ONLY", false); err != nil {

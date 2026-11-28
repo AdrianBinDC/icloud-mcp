@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -191,8 +192,9 @@ func setupTestServer(t *testing.T, mutateCfg func(*config.Config)) (*httptest.Se
 		Email:       email,
 		AppPassword: pass,
 		FromEmail:   email,
-		HTTPAddr:    "127.0.0.1:8080",
+		HTTPAddr:    "127.0.0.1:18420",
 		AuthToken:   "test-bearer-token",
+		Stateless:   true,
 		IMAPAddr:    imapAddr,
 		SMTPHost:    "127.0.0.1",
 		SMTPPort:    587,
@@ -461,4 +463,68 @@ func TestSafetyKillSwitches(t *testing.T) {
 			t.Fatalf("expected mail_create_draft allowed under ICLOUD_DISABLE_SEND, got: %s", extractText(t, draftRes))
 		}
 	})
+}
+
+func TestStatelessSurvivesServerRestart(t *testing.T) {
+	email := "alice@icloud.com"
+	pass := "app-secret"
+	imapAddr := startTestIMAP(t, email, pass)
+	calTS := startTestCalDAV(t)
+	cardTS := startTestCardDAV(t)
+
+	newHandler := func() http.Handler {
+		cfg := config.Config{
+			Email:       email,
+			AppPassword: pass,
+			FromEmail:   email,
+			HTTPAddr:    "127.0.0.1:18420",
+			AuthToken:   "test-bearer-token",
+			Stateless:   true,
+			IMAPAddr:    imapAddr,
+			SMTPHost:    "127.0.0.1",
+			SMTPPort:    587,
+			CalDAVURL:   calTS.URL,
+			CardDAVURL:  cardTS.URL,
+			OpTimeout:   10 * time.Second,
+		}
+		mailSvc := mail.NewService(cfg, mail.WithIMAPDialFunc(func(_ context.Context, addr string) (*imapclient.Client, error) {
+			return imapclient.DialInsecure(addr, nil)
+		}))
+		return NewHTTPHandler(Deps{
+			Config:   cfg,
+			Mail:     mailSvc,
+			Calendar: calendar.NewService(cfg),
+			Contacts: contacts.NewService(cfg),
+			Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+	}
+
+	var activeHandler atomic.Value
+	activeHandler.Store(newHandler())
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		activeHandler.Load().(http.Handler).ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.Close)
+
+	session := connectMCPClient(t, ts.URL+"/mcp", "test-bearer-token")
+	ctx := context.Background()
+
+	// Call before simulated container restart.
+	res1, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "calendar_list_calendars", Arguments: map[string]any{}})
+	if err != nil || res1.IsError {
+		t.Fatalf("pre-restart CallTool failed: err=%v res=%+v", err, res1)
+	}
+
+	// Simulate full server/container restart by swapping in a brand-new handler instance.
+	activeHandler.Store(newHandler())
+
+	// Same client session must succeed immediately with zero session-expired errors.
+	res2, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "contacts_list_address_books", Arguments: map[string]any{}})
+	if err != nil || res2.IsError {
+		t.Fatalf("post-restart CallTool failed: err=%v res=%+v", err, res2)
+	}
+	if !strings.Contains(extractText(t, res2), "iCloud Contacts") {
+		t.Errorf("unexpected post-restart response: %s", extractText(t, res2))
+	}
 }

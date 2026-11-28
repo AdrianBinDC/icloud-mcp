@@ -64,9 +64,12 @@ func TestLoadFromEnvDefaults(t *testing.T) {
 	if cfg.OpTimeout != DefaultOpTimeout {
 		t.Errorf("OpTimeout = %v, want %v", cfg.OpTimeout, DefaultOpTimeout)
 	}
-	if cfg.ReadOnly || cfg.DisableSend || cfg.Stateless {
-		t.Errorf("expected boolean flags false by default, got readOnly=%v disableSend=%v stateless=%v",
-			cfg.ReadOnly, cfg.DisableSend, cfg.Stateless)
+	if cfg.ReadOnly || cfg.DisableSend {
+		t.Errorf("expected safety flags false by default, got readOnly=%v disableSend=%v",
+			cfg.ReadOnly, cfg.DisableSend)
+	}
+	if !cfg.Stateless {
+		t.Errorf("Stateless = false, want true by default")
 	}
 }
 
@@ -240,6 +243,20 @@ func TestMCPPortSingleSourceOfTruth(t *testing.T) {
 		t.Setenv("MCP_PORT", "99999")
 		if _, err := LoadFromEnv(); err == nil {
 			t.Fatal("expected error for invalid MCP_PORT")
+		}
+	})
+
+	t.Run("MCP_STATELESS can explicitly opt back into stateful mode", func(t *testing.T) {
+		clearConfigEnv(t)
+		t.Setenv("ICLOUD_EMAIL", "alice@icloud.com")
+		t.Setenv("ICLOUD_APP_PASSWORD", "secret")
+		t.Setenv("MCP_STATELESS", "false")
+		cfg, err := LoadFromEnv()
+		if err != nil {
+			t.Fatalf("LoadFromEnv() error: %v", err)
+		}
+		if cfg.Stateless {
+			t.Errorf("Stateless = true, want false when MCP_STATELESS=false")
 		}
 	})
 }
