@@ -128,7 +128,7 @@ hermes mcp test icloud
 | `MCP_PORT` | No | `18420` | Single source of truth for HTTP port (Go, Docker, `--healthcheck`) |
 | `MCP_BIND_HOST` | No | `127.0.0.1` | Bind host (`compose.yaml` sets `0.0.0.0` inside Docker; host stays `127.0.0.1`) |
 | `MCP_AUTH_TOKEN` | No | `""` | Bearer token required on `/mcp` when set |
-| `MCP_STATELESS` | No | `false` | Enables stateless Streamable HTTP mode |
+| `MCP_STATELESS` | No | `true` | Stateless Streamable HTTP mode so container restarts stay invisible to clients |
 | `ICLOUD_READ_ONLY` | No | `false` | **Kill-switch:** blocks all mutating tools across Mail, Calendar, and Contacts |
 | `ICLOUD_DISABLE_SEND` | No | `false` | **Kill-switch:** blocks `mail_send_message` and `mailto:` unsubscribe sends (drafts/calendar/contacts writes stay allowed) |
 | `ICLOUD_OP_TIMEOUT` | No | `30s` | Per-tool upstream operation timeout |
