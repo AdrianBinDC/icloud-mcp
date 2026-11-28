@@ -99,7 +99,7 @@ Verify & reload:
 ```bash
 hermes mcp test icloud
 ```
-*(In an already-open Hermes session, run `/reload-mcp` to pick up all 21 tools immediately.)*
+*(In an already-open Hermes session, run `/reload-mcp` to pick up all 23 tools immediately.)*
 
 ### Any Streamable HTTP MCP Client (JSON)
 ```json
@@ -137,19 +137,21 @@ hermes mcp test icloud
 
 ---
 
-## 🛠️ Tool Reference (21 Tools)
+## 🛠️ Tool Reference (23 Tools)
 
-### 📬 Mail (9 Tools)
+### 📬 Mail (11 Tools)
 | Tool | Mode | What it does |
 |---|---|---|
 | `mail_list_mailboxes` | Read | List IMAP folders, special-use roles, and message/unread counts |
-| `mail_search_messages` | Read | Search newest-first with `newsletters_only`, `is_newsletter`, `has_one_click_unsubscribe`, and `list_id` |
+| `mail_search_messages` | Read | Search newest-first by UID with `total_matched`, `has_more`, `before_uid` cursor pagination, `mode` (`full`/`lite`/`uids_only`), and newsletter detection |
 | `mail_get_message` | Read | Non-destructive `BODY.PEEK` read (headers, cleaned text, unsubscribe info, attachments) |
 | `mail_send_message` | Send | Send via `smtp.mail.me.com:587` STARTTLS with reply threading (`in_reply_to`/`references`) |
 | `mail_create_draft` | Write | Save RFC 5322 draft into iCloud `Drafts` (`\Draft`, `\Seen`) |
 | `mail_update_flags` | Write | Toggle `seen`, `flagged`, or `answered` flags by UID |
 | `mail_move_message` | Write | Move by UID (supports aliases: `inbox`, `archive`, `trash`, `junk`, `sent`, `drafts`) |
-| `mail_delete_message` | Write | Move to `Deleted Messages` (default) or permanently expunge (`permanent: true`) |
+| `mail_delete_message` | Write* | Delete specific UIDs with `dry_run` (*read-only safe*), `expected_from` sender-scope guard, and exact `deleted`/`missing`/`skipped` UIDs |
+| `mail_delete_by_filter` | Write* | Server-side bulk delete by filter (`from`, `newsletters_only`, `exclude_from`) with `dry_run` grouped sender breakdown — zero UIDs in LLM context |
+| `mail_move_by_filter` | Write* | Server-side bulk move by filter to `destination_mailbox` with `dry_run` grouped sender breakdown |
 | `mail_unsubscribe` | Write* | 3-tier unsubscribe: RFC 8058 One-Click `POST` (SSRF-safe) → RFC 2369 `mailto:` → manual link; supports `dry_run` (*read-only safe*) and `archive_after` |
 
 ### 📅 Calendar (6 Tools)

@@ -299,8 +299,8 @@ func TestStreamableHTTPEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
-	if len(listRes.Tools) != 21 {
-		t.Fatalf("ListTools count = %d, want 21", len(listRes.Tools))
+	if len(listRes.Tools) != 23 {
+		t.Fatalf("ListTools count = %d, want 23", len(listRes.Tools))
 	}
 	toolNames := make(map[string]bool, len(listRes.Tools))
 	for _, tool := range listRes.Tools {
@@ -312,7 +312,8 @@ func TestStreamableHTTPEndToEnd(t *testing.T) {
 	for _, expected := range []string{
 		"mail_list_mailboxes", "mail_search_messages", "mail_get_message",
 		"mail_send_message", "mail_create_draft", "mail_update_flags",
-		"mail_move_message", "mail_delete_message", "mail_unsubscribe",
+		"mail_move_message", "mail_delete_message", "mail_delete_by_filter",
+		"mail_move_by_filter", "mail_unsubscribe",
 		"calendar_list_calendars", "calendar_list_events", "calendar_get_event",
 		"calendar_create_event", "calendar_update_event", "calendar_delete_event",
 		"contacts_list_address_books", "contacts_search_contacts", "contacts_get_contact",
@@ -354,8 +355,26 @@ func TestStreamableHTTPEndToEnd(t *testing.T) {
 		if res.IsError {
 			t.Fatalf("mail_search_messages IsError: %s", extractText(t, res))
 		}
-		if !strings.Contains(extractText(t, res), "Weekly Digest") {
-			t.Errorf("expected Weekly Digest in search output: %s", extractText(t, res))
+		txt := extractText(t, res)
+		if !strings.Contains(txt, "Weekly Digest") || !strings.Contains(txt, `"total_matched":1`) {
+			t.Errorf("expected Weekly Digest and compact total_matched in search output: %s", txt)
+		}
+	})
+
+	t.Run("mail_delete_by_filter dry_run", func(t *testing.T) {
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "mail_delete_by_filter",
+			Arguments: map[string]any{"from": "example.com", "dry_run": true},
+		})
+		if err != nil {
+			t.Fatalf("CallTool mail_delete_by_filter: %v", err)
+		}
+		if res.IsError {
+			t.Fatalf("mail_delete_by_filter IsError: %s", extractText(t, res))
+		}
+		txt := extractText(t, res)
+		if !strings.Contains(txt, `"total_matched":1`) || !strings.Contains(txt, `"dry_run":true`) {
+			t.Errorf("unexpected mail_delete_by_filter dry_run output: %s", txt)
 		}
 	})
 

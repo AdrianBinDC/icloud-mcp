@@ -20,10 +20,13 @@ type searchMessagesArgs struct {
 	Subject         string `json:"subject,omitempty" jsonschema:"Filter by Subject header substring"`
 	Since           string `json:"since,omitempty" jsonschema:"Return messages on or after this date (YYYY-MM-DD or RFC3339)"`
 	Before          string `json:"before,omitempty" jsonschema:"Return messages before this date (YYYY-MM-DD or RFC3339)"`
+	BeforeUID       uint32 `json:"before_uid,omitempty" jsonschema:"Cursor for UID pagination: only return messages with UID strictly less than before_uid (use next_before_uid from previous page)"`
+	SinceUID        uint32 `json:"since_uid,omitempty" jsonschema:"Only return messages with UID strictly greater than since_uid"`
 	UnreadOnly      bool   `json:"unread_only,omitempty" jsonschema:"Only return unread messages"`
 	FlaggedOnly     bool   `json:"flagged_only,omitempty" jsonschema:"Only return flagged/starred messages"`
 	NewslettersOnly bool   `json:"newsletters_only,omitempty" jsonschema:"Only return newsletter/mailing-list messages with List-Unsubscribe or List-ID headers"`
-	Limit           int    `json:"limit,omitempty" jsonschema:"Maximum number of messages to return (default 25, max 100)"`
+	Mode            string `json:"mode,omitempty" jsonschema:"Payload mode: full (default, includes newsletter headers), lite (UID/from/subject/date/unread only, faster and smaller), or uids_only (UIDs only, no header fetch)"`
+	Limit           int    `json:"limit,omitempty" jsonschema:"Maximum items per page (default 25; max 100 for full/lite, max 500 for uids_only)"`
 }
 
 type getMessageArgs struct {
@@ -72,9 +75,45 @@ type moveMessageArgs struct {
 }
 
 type deleteMessageArgs struct {
-	Mailbox   string   `json:"mailbox,omitempty" jsonschema:"Mailbox name or alias (default INBOX)"`
-	UIDs      []uint32 `json:"uids" jsonschema:"List of message UIDs to delete"`
-	Permanent bool     `json:"permanent,omitempty" jsonschema:"If false (default), moves to Deleted Messages; if true, permanently expunges"`
+	Mailbox      string   `json:"mailbox,omitempty" jsonschema:"Mailbox name or alias (default INBOX)"`
+	UIDs         []uint32 `json:"uids" jsonschema:"List of message UIDs to delete"`
+	Permanent    bool     `json:"permanent,omitempty" jsonschema:"If false (default), moves to Deleted Messages; if true, permanently expunges"`
+	DryRun       bool     `json:"dry_run,omitempty" jsonschema:"If true, verify UIDs and preview sender breakdown without deleting"`
+	ExpectedFrom string   `json:"expected_from,omitempty" jsonschema:"Optional sender-scope guard: skip any UID whose From header does not contain this substring (case-insensitive)"`
+}
+
+type deleteByFilterArgs struct {
+	Mailbox         string   `json:"mailbox,omitempty" jsonschema:"Mailbox name or alias (default INBOX)"`
+	Query           string   `json:"query,omitempty" jsonschema:"Free-text search filter"`
+	From            string   `json:"from,omitempty" jsonschema:"Filter by From header substring (e.g. ecobee.com or hbomax.com)"`
+	To              string   `json:"to,omitempty" jsonschema:"Filter by To header substring"`
+	Subject         string   `json:"subject,omitempty" jsonschema:"Filter by Subject header substring"`
+	Since           string   `json:"since,omitempty" jsonschema:"Match messages on or after date (YYYY-MM-DD or RFC3339)"`
+	Before          string   `json:"before,omitempty" jsonschema:"Match messages before date (YYYY-MM-DD or RFC3339)"`
+	UnreadOnly      bool     `json:"unread_only,omitempty" jsonschema:"Only match unread messages"`
+	FlaggedOnly     bool     `json:"flagged_only,omitempty" jsonschema:"Only match flagged/starred messages"`
+	NewslettersOnly bool     `json:"newsletters_only,omitempty" jsonschema:"Only match newsletters (List-Unsubscribe or List-ID)"`
+	ExcludeFrom     []string `json:"exclude_from,omitempty" jsonschema:"Optional From substrings to preserve/exclude (e.g. auth.ecobee.com or service.hbomax.com for 2FA/transactional mail)"`
+	Permanent       bool     `json:"permanent,omitempty" jsonschema:"If false (default), moves to Deleted Messages; if true, permanently expunges"`
+	DryRun          bool     `json:"dry_run,omitempty" jsonschema:"Recommended true first: returns exact total_matched, grouped sender breakdown, and sample subjects without deleting anything"`
+	MaxMessages     int      `json:"max_messages,omitempty" jsonschema:"Safety cap on messages deleted per call (default 500, max 2000)"`
+}
+
+type moveByFilterArgs struct {
+	SourceMailbox      string   `json:"source_mailbox,omitempty" jsonschema:"Source mailbox name or alias (default INBOX)"`
+	DestinationMailbox string   `json:"destination_mailbox" jsonschema:"Destination mailbox name or alias (e.g. archive, trash, junk, INBOX)"`
+	Query              string   `json:"query,omitempty" jsonschema:"Free-text search filter"`
+	From               string   `json:"from,omitempty" jsonschema:"Filter by From header substring"`
+	To                 string   `json:"to,omitempty" jsonschema:"Filter by To header substring"`
+	Subject            string   `json:"subject,omitempty" jsonschema:"Filter by Subject header substring"`
+	Since              string   `json:"since,omitempty" jsonschema:"Match messages on or after date (YYYY-MM-DD or RFC3339)"`
+	Before             string   `json:"before,omitempty" jsonschema:"Match messages before date (YYYY-MM-DD or RFC3339)"`
+	UnreadOnly         bool     `json:"unread_only,omitempty" jsonschema:"Only match unread messages"`
+	FlaggedOnly        bool     `json:"flagged_only,omitempty" jsonschema:"Only match flagged/starred messages"`
+	NewslettersOnly    bool     `json:"newsletters_only,omitempty" jsonschema:"Only match newsletters (List-Unsubscribe or List-ID)"`
+	ExcludeFrom        []string `json:"exclude_from,omitempty" jsonschema:"Optional From substrings to exclude from the move"`
+	DryRun             bool     `json:"dry_run,omitempty" jsonschema:"Recommended true first: returns exact total_matched, grouped sender breakdown, and sample subjects without moving anything"`
+	MaxMessages        int      `json:"max_messages,omitempty" jsonschema:"Safety cap on messages moved per call (default 500, max 2000)"`
 }
 
 type unsubscribeArgs struct {
@@ -118,13 +157,19 @@ func registerMailTools(srv *mcp.Server, deps Deps) {
 
 	addLoggedTool(srv, deps, &mcp.Tool{
 		Name:        "mail_search_messages",
-		Description: "Search iCloud Mail messages newest-first with newsletter and one-click unsubscribe detection metadata.",
+		Description: "Search iCloud Mail newest-first by UID with total_matched, has_more, before_uid cursor pagination, and mode (full, lite, or uids_only). For bulk delete/move by sender, prefer mail_delete_by_filter or mail_move_by_filter instead of paginating UIDs.",
 	}, func(ctx context.Context, args searchMessagesArgs, meta *toolMeta) (any, error) {
 		ctx, cancel := withOpTimeout(ctx, deps.Config)
 		defer cancel()
 
+		mode := args.Mode
+		if mode == "" {
+			mode = "full"
+		}
 		meta.Add(slog.String("mailbox", mailboxOrDefault(args.Mailbox)))
+		meta.Add(slog.String("mode", mode))
 		meta.Add(slog.Int("limit", args.Limit))
+		meta.Add(slog.Bool("has_before_uid", args.BeforeUID > 0))
 		meta.Add(slog.Bool("newsletters_only", args.NewslettersOnly))
 		meta.Add(slog.Bool("unread_only", args.UnreadOnly))
 		meta.Add(slog.Bool("flagged_only", args.FlaggedOnly))
@@ -134,7 +179,7 @@ func registerMailTools(srv *mcp.Server, deps Deps) {
 		meta.Add(slog.Bool("has_subject", args.Subject != ""))
 		meta.Add(slog.Bool("has_date_range", args.Since != "" || args.Before != ""))
 
-		messages, err := deps.Mail.SearchMessages(ctx, mail.SearchRequest{
+		page, err := deps.Mail.SearchMessagesPage(ctx, mail.SearchRequest{
 			Mailbox:         args.Mailbox,
 			Query:           args.Query,
 			From:            args.From,
@@ -142,19 +187,21 @@ func registerMailTools(srv *mcp.Server, deps Deps) {
 			Subject:         args.Subject,
 			Since:           args.Since,
 			Before:          args.Before,
+			BeforeUID:       args.BeforeUID,
+			SinceUID:        args.SinceUID,
 			UnreadOnly:      args.UnreadOnly,
 			FlaggedOnly:     args.FlaggedOnly,
 			NewslettersOnly: args.NewslettersOnly,
+			Mode:            args.Mode,
 			Limit:           args.Limit,
 		})
 		if err != nil {
 			return nil, err
 		}
-		if messages == nil {
-			messages = []mail.MessageSummary{}
-		}
-		meta.Add(slog.Int("result_count", len(messages)))
-		return map[string]any{"messages": messages, "count": len(messages)}, nil
+		meta.Add(slog.Int("result_count", page.Count))
+		meta.Add(slog.Int("total_matched", page.TotalMatched))
+		meta.Add(slog.Bool("has_more", page.HasMore))
+		return page, nil
 	})
 
 	addLoggedTool(srv, deps, &mcp.Tool{
@@ -299,30 +346,128 @@ func registerMailTools(srv *mcp.Server, deps Deps) {
 
 	addLoggedTool(srv, deps, &mcp.Tool{
 		Name:        "mail_delete_message",
-		Description: "Delete iCloud Mail messages by UID: moves to Deleted Messages by default, or permanently expunges when permanent=true.",
+		Description: "Delete specific iCloud Mail messages by UID (moves to Deleted Messages by default, or expunges when permanent=true). Supports dry_run, expected_from sender-scope guard, and reports exact deleted/missing/skipped UIDs. For bulk sender cleanup, use mail_delete_by_filter instead.",
 	}, func(ctx context.Context, args deleteMessageArgs, meta *toolMeta) (any, error) {
 		meta.Add(slog.String("mailbox", mailboxOrDefault(args.Mailbox)))
 		meta.Add(slog.Int("uid_count", len(args.UIDs)))
 		meta.Add(slog.Bool("permanent", args.Permanent))
+		meta.Add(slog.Bool("dry_run", args.DryRun))
+		meta.Add(slog.Bool("has_expected_from", args.ExpectedFrom != ""))
 
-		if err := checkWritable(deps.Config); err != nil {
-			return nil, err
+		if !args.DryRun {
+			if err := checkWritable(deps.Config); err != nil {
+				return nil, err
+			}
 		}
 		ctx, cancel := withOpTimeout(ctx, deps.Config)
 		defer cancel()
 
-		if err := deps.Mail.DeleteMessage(ctx, mail.DeleteMessageRequest{
-			Mailbox:   args.Mailbox,
-			UIDs:      args.UIDs,
-			Permanent: args.Permanent,
-		}); err != nil {
+		res, err := deps.Mail.DeleteMessageWithResult(ctx, mail.DeleteMessageRequest{
+			Mailbox:      args.Mailbox,
+			UIDs:         args.UIDs,
+			Permanent:    args.Permanent,
+			DryRun:       args.DryRun,
+			ExpectedFrom: args.ExpectedFrom,
+		})
+		if err != nil {
 			return nil, err
 		}
-		return map[string]any{
-			"deleted":   true,
-			"uids":      args.UIDs,
-			"permanent": args.Permanent,
-		}, nil
+		meta.Add(slog.Int("deleted_count", res.DeletedCount))
+		meta.Add(slog.Int("missing_count", len(res.MissingUIDs)))
+		meta.Add(slog.Int("skipped_count", len(res.SkippedUIDs)))
+		return res, nil
+	})
+
+	addLoggedTool(srv, deps, &mcp.Tool{
+		Name:        "mail_delete_by_filter",
+		Description: "Server-side bulk delete matching a filter (e.g. from a sender) without enumerating UIDs in context. Always call with dry_run=true first to inspect exact total_matched and sender breakdown (including transactional/2FA addresses you can protect via exclude_from), then call with dry_run=false.",
+	}, func(ctx context.Context, args deleteByFilterArgs, meta *toolMeta) (any, error) {
+		meta.Add(slog.String("mailbox", mailboxOrDefault(args.Mailbox)))
+		meta.Add(slog.Bool("dry_run", args.DryRun))
+		meta.Add(slog.Bool("permanent", args.Permanent))
+		meta.Add(slog.Bool("has_from", args.From != ""))
+		meta.Add(slog.Bool("has_query", args.Query != ""))
+		meta.Add(slog.Bool("newsletters_only", args.NewslettersOnly))
+		meta.Add(slog.Int("exclude_from_count", len(args.ExcludeFrom)))
+
+		if !args.DryRun {
+			if err := checkWritable(deps.Config); err != nil {
+				return nil, err
+			}
+		}
+		ctx, cancel := withOpTimeout(ctx, deps.Config)
+		defer cancel()
+
+		res, err := deps.Mail.DeleteByFilter(ctx, mail.BulkFilterRequest{
+			Mailbox:         args.Mailbox,
+			Query:           args.Query,
+			From:            args.From,
+			To:              args.To,
+			Subject:         args.Subject,
+			Since:           args.Since,
+			Before:          args.Before,
+			UnreadOnly:      args.UnreadOnly,
+			FlaggedOnly:     args.FlaggedOnly,
+			NewslettersOnly: args.NewslettersOnly,
+			ExcludeFrom:     args.ExcludeFrom,
+			Permanent:       args.Permanent,
+			DryRun:          args.DryRun,
+			MaxMessages:     args.MaxMessages,
+		})
+		if err != nil {
+			return nil, err
+		}
+		meta.Add(slog.Int("total_matched", res.TotalMatched))
+		meta.Add(slog.Int("excluded_count", res.ExcludedCount))
+		meta.Add(slog.Int("affected_count", res.AffectedCount))
+		meta.Add(slog.Bool("truncated", res.Truncated))
+		return res, nil
+	})
+
+	addLoggedTool(srv, deps, &mcp.Tool{
+		Name:        "mail_move_by_filter",
+		Description: "Server-side bulk move matching a filter to destination_mailbox (e.g. archive, trash, junk) without enumerating UIDs in context. Call with dry_run=true first to preview total_matched and sender breakdown.",
+	}, func(ctx context.Context, args moveByFilterArgs, meta *toolMeta) (any, error) {
+		meta.Add(slog.String("source_mailbox", mailboxOrDefault(args.SourceMailbox)))
+		meta.Add(slog.String("destination_mailbox", args.DestinationMailbox))
+		meta.Add(slog.Bool("dry_run", args.DryRun))
+		meta.Add(slog.Bool("has_from", args.From != ""))
+		meta.Add(slog.Bool("has_query", args.Query != ""))
+		meta.Add(slog.Bool("newsletters_only", args.NewslettersOnly))
+		meta.Add(slog.Int("exclude_from_count", len(args.ExcludeFrom)))
+
+		if !args.DryRun {
+			if err := checkWritable(deps.Config); err != nil {
+				return nil, err
+			}
+		}
+		ctx, cancel := withOpTimeout(ctx, deps.Config)
+		defer cancel()
+
+		res, err := deps.Mail.MoveByFilter(ctx, mail.BulkFilterRequest{
+			Mailbox:            args.SourceMailbox,
+			DestinationMailbox: args.DestinationMailbox,
+			Query:              args.Query,
+			From:               args.From,
+			To:                 args.To,
+			Subject:            args.Subject,
+			Since:              args.Since,
+			Before:             args.Before,
+			UnreadOnly:         args.UnreadOnly,
+			FlaggedOnly:        args.FlaggedOnly,
+			NewslettersOnly:    args.NewslettersOnly,
+			ExcludeFrom:        args.ExcludeFrom,
+			DryRun:             args.DryRun,
+			MaxMessages:        args.MaxMessages,
+		})
+		if err != nil {
+			return nil, err
+		}
+		meta.Add(slog.Int("total_matched", res.TotalMatched))
+		meta.Add(slog.Int("excluded_count", res.ExcludedCount))
+		meta.Add(slog.Int("affected_count", res.AffectedCount))
+		meta.Add(slog.Bool("truncated", res.Truncated))
+		return res, nil
 	})
 
 	addLoggedTool(srv, deps, &mcp.Tool{
