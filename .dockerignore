@@ -1,0 +1,12 @@
+.git
+.gitignore
+.env
+.env.*
+bin/
+icloud-mcp
+*.md
+*.out
+coverage.txt
+.DS_Store
+.idea/
+.vscode/
