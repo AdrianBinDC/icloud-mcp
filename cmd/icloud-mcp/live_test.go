@@ -6,6 +6,7 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/AdrianBinDC/icloud-mcp/internal/calendar"
 	"github.com/AdrianBinDC/icloud-mcp/internal/config"
@@ -34,6 +35,37 @@ func TestLiveSmoke(t *testing.T) {
 			t.Fatal("expected at least 1 IMAP mailbox")
 		}
 		t.Logf("found %d mailboxes", len(boxes))
+	})
+
+	t.Run("Mail IMAP NewslettersOnly Search and DryRun Bulk", func(t *testing.T) {
+		svc := mail.NewService(cfg)
+		page, err := svc.SearchMessagesPage(ctx, mail.SearchRequest{
+			Mailbox:         "INBOX",
+			NewslettersOnly: true,
+			Mode:            "full",
+			Limit:           3,
+		})
+		if err != nil {
+			t.Fatalf("SearchMessagesPage newsletters_only: %v", err)
+		}
+		for _, m := range page.Messages {
+			if !m.IsNewsletter {
+				t.Errorf("returned non-newsletter UID %d from newsletters_only search", m.UID)
+			}
+		}
+		t.Logf("search newsletters_only: count=%d total_matched>=%d has_more=%v", page.Count, page.TotalMatched, page.HasMore)
+
+		since := time.Now().UTC().AddDate(0, 0, -7).Format("2006-01-02")
+		dry, err := svc.DeleteByFilter(ctx, mail.BulkFilterRequest{
+			Mailbox:         "INBOX",
+			Since:           since,
+			NewslettersOnly: true,
+			DryRun:          true,
+		})
+		if err != nil {
+			t.Fatalf("DeleteByFilter dry_run newsletters_only: %v", err)
+		}
+		t.Logf("bulk dry_run newsletters_only (since %s): total_matched=%d senders=%d", since, dry.TotalMatched, len(dry.Senders))
 	})
 
 	t.Run("Mail SMTP CheckSMTP", func(t *testing.T) {
