@@ -201,3 +201,151 @@ func TestBulkDeleteAndMoveByFilter(t *testing.T) {
 		t.Fatalf("expected only auth.ecobee.example remaining in INBOX, got %+v", remaining.Messages)
 	}
 }
+
+func TestBuildSearchCriteriaOmitsNewsletterHeaders(t *testing.T) {
+	criteria, err := buildSearchCriteria(SearchRequest{
+		From:            "example.com",
+		NewslettersOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("buildSearchCriteria: %v", err)
+	}
+	if len(criteria.Or) != 0 {
+		t.Fatalf("expected no OR criteria for newsletters_only (iCloud rejects HEADER List-Unsubscribe/List-ID), got %+v", criteria.Or)
+	}
+	for _, h := range criteria.Header {
+		if strings.EqualFold(h.Key, "List-Unsubscribe") || strings.EqualFold(h.Key, "List-ID") {
+			t.Fatalf("unexpected newsletter header in IMAP SEARCH criteria: %+v", h)
+		}
+	}
+}
+
+func TestSearchMessagesPageNewslettersOnlyMultiChunkPagination(t *testing.T) {
+	ts := startTestIMAP(t, true)
+
+	// Interleave newsletters (List-Unsubscribe or List-ID) and regular mail across UIDs 1..8.
+	// Newsletters are UIDs 1 (List-Unsubscribe), 3 (List-ID), 6 (List-Unsubscribe), 7 (List-ID).
+	uid1 := ts.appendMessage(t, "INBOX", "From: News <n1@example.com>\r\nTo: alice@icloud.com\r\nSubject: N1\r\nList-Unsubscribe: <https://example.com/u/1>\r\n\r\nBody 1")
+	ts.appendMessage(t, "INBOX", "From: Friend <f2@example.com>\r\nTo: alice@icloud.com\r\nSubject: R2\r\n\r\nBody 2")
+	uid3 := ts.appendMessage(t, "INBOX", "From: List <n3@example.com>\r\nTo: alice@icloud.com\r\nSubject: N3\r\nList-ID: <list3.example.com>\r\n\r\nBody 3")
+	ts.appendMessage(t, "INBOX", "From: Friend <f4@example.com>\r\nTo: alice@icloud.com\r\nSubject: R4\r\n\r\nBody 4")
+	ts.appendMessage(t, "INBOX", "From: Friend <f5@example.com>\r\nTo: alice@icloud.com\r\nSubject: R5\r\n\r\nBody 5")
+	uid6 := ts.appendMessage(t, "INBOX", "From: News <n6@example.com>\r\nTo: alice@icloud.com\r\nSubject: N6\r\nList-Unsubscribe: <mailto:unsub@example.com>\r\n\r\nBody 6")
+	uid7 := ts.appendMessage(t, "INBOX", "From: List <n7@example.com>\r\nTo: alice@icloud.com\r\nSubject: N7\r\nList-Id: <list7.example.com>\r\n\r\nBody 7")
+	ts.appendMessage(t, "INBOX", "From: Friend <f8@example.com>\r\nTo: alice@icloud.com\r\nSubject: R8\r\n\r\nBody 8")
+
+	// Force multi-chunk scanning (batchSize=2) to exercise chunk ordering and early stopping.
+	origBatch := newsletterScanBatchSize
+	newsletterScanBatchSize = 2
+	t.Cleanup(func() { newsletterScanBatchSize = origBatch })
+
+	svc := NewService(baseTestConfig(ts.addr), WithAllowPlainIMAP(true))
+	ctx := context.Background()
+
+	// Page 1 (lite mode, limit 2): should return UIDs [7, 6], has_more=true, next_before_uid=6.
+	p1, err := svc.SearchMessagesPage(ctx, SearchRequest{
+		Mailbox:         "INBOX",
+		NewslettersOnly: true,
+		Mode:            "lite",
+		Limit:           2,
+	})
+	if err != nil {
+		t.Fatalf("page 1 error: %v", err)
+	}
+	if p1.Count != 2 || !p1.HasMore || p1.NextBeforeUID != uid6 {
+		t.Fatalf("unexpected page 1 metadata: %+v", p1)
+	}
+	if p1.Messages[0].UID != uid7 || p1.Messages[1].UID != uid6 {
+		t.Fatalf("page 1 UIDs = [%d, %d], want [%d, %d]", p1.Messages[0].UID, p1.Messages[1].UID, uid7, uid6)
+	}
+
+	// Page 2 (uids_only, before_uid=6, limit 2): should return UIDs [3, 1], has_more=false.
+	p2, err := svc.SearchMessagesPage(ctx, SearchRequest{
+		Mailbox:         "INBOX",
+		NewslettersOnly: true,
+		Mode:            "uids_only",
+		BeforeUID:       p1.NextBeforeUID,
+		Limit:           2,
+	})
+	if err != nil {
+		t.Fatalf("page 2 error: %v", err)
+	}
+	if p2.Count != 2 || p2.TotalMatched != 2 || p2.HasMore || p2.NextBeforeUID != 0 {
+		t.Fatalf("unexpected page 2 metadata: %+v", p2)
+	}
+	if len(p2.UIDs) != 2 || p2.UIDs[0] != uid3 || p2.UIDs[1] != uid1 {
+		t.Fatalf("page 2 UIDs = %v, want [%d, %d]", p2.UIDs, uid3, uid1)
+	}
+}
+
+func TestBulkDeleteAndMoveByFilterNewslettersOnly(t *testing.T) {
+	ts := startTestIMAP(t, true)
+
+	// Same domain ("brand.example") has:
+	// - 2 newsletters from promo@brand.example (List-Unsubscribe / List-ID)
+	// - 1 newsletter from digest@brand.example (protected via ExcludeFrom)
+	// - 1 non-newsletter 2FA email from auth@brand.example (no List-Unsubscribe/List-ID)
+	ts.appendMessage(t, "INBOX", "From: Promo <promo@brand.example>\r\nTo: alice@icloud.com\r\nSubject: Deal 1\r\nList-Unsubscribe: <https://brand.example/u/1>\r\n\r\nDeal 1")
+	ts.appendMessage(t, "INBOX", "From: Promo <promo@brand.example>\r\nTo: alice@icloud.com\r\nSubject: Deal 2\r\nList-ID: <promo.brand.example>\r\n\r\nDeal 2")
+	ts.appendMessage(t, "INBOX", "From: Digest <digest@brand.example>\r\nTo: alice@icloud.com\r\nSubject: Weekly Digest\r\nList-Unsubscribe: <https://brand.example/u/3>\r\n\r\nDigest")
+	ts.appendMessage(t, "INBOX", "From: Auth <auth@brand.example>\r\nTo: alice@icloud.com\r\nSubject: Login Code\r\n\r\n123456")
+
+	svc := NewService(baseTestConfig(ts.addr), WithAllowPlainIMAP(true))
+	ctx := context.Background()
+
+	// 1. Dry-run preview with newsletters_only=true must match only the 3 newsletters, NOT auth@brand.example.
+	preview, err := svc.DeleteByFilter(ctx, BulkFilterRequest{
+		From:            "brand.example",
+		NewslettersOnly: true,
+		DryRun:          true,
+	})
+	if err != nil {
+		t.Fatalf("dry-run DeleteByFilter newsletters_only: %v", err)
+	}
+	if preview.TotalMatched != 3 || preview.AffectedCount != 0 || preview.ExcludedCount != 0 {
+		t.Fatalf("unexpected preview counts: %+v", preview)
+	}
+	for _, s := range preview.Senders {
+		if strings.Contains(s.From, "auth@brand.example") {
+			t.Fatalf("non-newsletter sender leaked into preview: %+v", preview.Senders)
+		}
+	}
+
+	// 2. Execute DeleteByFilter with newsletters_only=true + ExcludeFrom protecting digest@brand.example.
+	// Only the 2 promo newsletters should be deleted; digest (excluded) and auth (non-newsletter) must remain.
+	delRes, err := svc.DeleteByFilter(ctx, BulkFilterRequest{
+		From:            "brand.example",
+		NewslettersOnly: true,
+		ExcludeFrom:     []string{"digest@brand.example"},
+		DryRun:          false,
+	})
+	if err != nil {
+		t.Fatalf("DeleteByFilter newsletters_only + exclude: %v", err)
+	}
+	if delRes.TotalMatched != 2 || delRes.ExcludedCount != 1 || delRes.AffectedCount != 2 {
+		t.Fatalf("unexpected DeleteByFilter result: %+v", delRes)
+	}
+
+	// 3. Execute MoveByFilter with newsletters_only=true and NO ExcludeFrom (exercises the non-envelope header-only path).
+	// Should archive digest@brand.example and leave auth@brand.example untouched in INBOX.
+	moveRes, err := svc.MoveByFilter(ctx, BulkFilterRequest{
+		From:               "brand.example",
+		NewslettersOnly:    true,
+		DestinationMailbox: "archive",
+		DryRun:             false,
+	})
+	if err != nil {
+		t.Fatalf("MoveByFilter newsletters_only: %v", err)
+	}
+	if moveRes.TotalMatched != 1 || moveRes.AffectedCount != 1 {
+		t.Fatalf("unexpected MoveByFilter result: %+v", moveRes)
+	}
+
+	remaining, err := svc.SearchMessagesPage(ctx, SearchRequest{Mailbox: "INBOX"})
+	if err != nil {
+		t.Fatalf("search INBOX after bulk newsletter actions: %v", err)
+	}
+	if remaining.TotalMatched != 1 || !strings.Contains(remaining.Messages[0].From, "auth@brand.example") {
+		t.Fatalf("expected only non-newsletter auth@brand.example remaining in INBOX, got %+v", remaining.Messages)
+	}
+}

@@ -175,11 +175,14 @@ func (s *Service) bulkByFilter(ctx context.Context, action string, req BulkFilte
 
 		// Inspect envelopes when dry_run or exclude_from is used so we can return an exact
 		// sender breakdown (catching 2FA/transactional addresses) and filter out exclusions.
+		// When newsletters_only is enabled, also peek List-Unsubscribe / List-ID headers
+		// client-side because iCloud IMAP rejects UID SEARCH HEADER on those fields.
 		targetUIDs := allUIDs
-		if req.DryRun || len(excludeLower) > 0 {
-			envelopes, err := fetchEnvelopesChunked(c, allUIDs)
+		needEnvelopes := req.DryRun || len(excludeLower) > 0
+		if needEnvelopes || req.NewslettersOnly {
+			metaByUID, err := fetchBulkMetadataChunked(ctx, c, allUIDs, needEnvelopes, req.NewslettersOnly)
 			if err != nil {
-				return fmt.Errorf("fetch envelopes in %q: %w", mailbox, err)
+				return fmt.Errorf("fetch message metadata in %q: %w", mailbox, err)
 			}
 
 			senderCounts := make(map[string]int)
@@ -188,32 +191,39 @@ func (s *Service) bulkByFilter(ctx context.Context, action string, req BulkFilte
 			filtered := make([]uint32, 0, len(allUIDs))
 
 			for _, u := range allUIDs {
-				env, ok := envelopes[u]
+				meta, ok := metaByUID[u]
 				if !ok {
 					continue
 				}
-				fromStr := envelopeFrom(env)
-				if matchesAnySubstring(fromStr, excludeLower) {
-					res.ExcludedCount++
+				if req.NewslettersOnly && !meta.isNewsletter {
 					continue
 				}
-				filtered = append(filtered, u)
-				if fromStr != "" {
-					senderCounts[fromStr]++
-				}
-				if len(samples) < maxSampleSubjects && env != nil {
-					subj := truncateRunes(strings.TrimSpace(env.Subject), maxSampleSubjectRunes)
-					if subj != "" {
-						if _, dup := sampleSeen[subj]; !dup {
-							sampleSeen[subj] = struct{}{}
-							samples = append(samples, subj)
+				if needEnvelopes {
+					fromStr := envelopeFrom(meta.envelope)
+					if matchesAnySubstring(fromStr, excludeLower) {
+						res.ExcludedCount++
+						continue
+					}
+					if fromStr != "" {
+						senderCounts[fromStr]++
+					}
+					if len(samples) < maxSampleSubjects && meta.envelope != nil {
+						subj := truncateRunes(strings.TrimSpace(meta.envelope.Subject), maxSampleSubjectRunes)
+						if subj != "" {
+							if _, dup := sampleSeen[subj]; !dup {
+								sampleSeen[subj] = struct{}{}
+								samples = append(samples, subj)
+							}
 						}
 					}
 				}
+				filtered = append(filtered, u)
 			}
 			targetUIDs = filtered
-			res.Senders = topSenderCounts(senderCounts, maxTopSenders)
-			res.SampleSubjects = samples
+			if needEnvelopes {
+				res.Senders = topSenderCounts(senderCounts, maxTopSenders)
+				res.SampleSubjects = samples
+			}
 		}
 
 		res.TotalMatched = len(targetUIDs)
@@ -269,6 +279,50 @@ func hasAnyBulkFilter(req BulkFilterRequest) bool {
 		req.UnreadOnly ||
 		req.FlaggedOnly ||
 		req.NewslettersOnly
+}
+
+type bulkMessageMeta struct {
+	envelope     *imap.Envelope
+	isNewsletter bool
+}
+
+func fetchBulkMetadataChunked(
+	ctx context.Context,
+	c *imapclient.Client,
+	uids []uint32,
+	includeEnvelope bool,
+	includeNewsletter bool,
+) (map[uint32]bulkMessageMeta, error) {
+	out := make(map[uint32]bulkMessageMeta, len(uids))
+	fetchOpts := &imap.FetchOptions{
+		UID:      true,
+		Envelope: includeEnvelope,
+	}
+	var headerSection *imap.FetchItemBodySection
+	if includeNewsletter {
+		headerSection = newsletterHeaderSection()
+		fetchOpts.BodySection = []*imap.FetchItemBodySection{headerSection}
+	}
+
+	for _, chunk := range chunkUIDs(uids, imapBatchSize) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		fetched, err := c.Fetch(toUIDSet(chunk), fetchOpts).Collect()
+		if err != nil {
+			return nil, err
+		}
+		for _, msg := range fetched {
+			meta := bulkMessageMeta{
+				envelope: msg.Envelope,
+			}
+			if includeNewsletter {
+				meta.isNewsletter = hasNewsletterHeaders(extractHeaderBytes(msg, headerSection))
+			}
+			out[uint32(msg.UID)] = meta
+		}
+	}
+	return out, nil
 }
 
 func fetchEnvelopesChunked(c *imapclient.Client, uids []uint32) (map[uint32]*imap.Envelope, error) {

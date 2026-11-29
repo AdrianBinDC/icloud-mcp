@@ -314,6 +314,16 @@ func (s *Service) SearchMessagesPage(ctx context.Context, req SearchRequest) (*S
 			return filtered[i] > filtered[j]
 		})
 
+		if req.NewslettersOnly {
+			// iCloud IMAP rejects UID SEARCH HEADER on List-Unsubscribe / List-ID with
+			// NO [UNAVAILABLE] Unexpected exception, so filter client-side in newest-first
+			// chunks, stopping once we have limit+1 matches to determine has_more accurately.
+			filtered, err = filterNewsletterUIDs(ctx, c, filtered, limit+1, newsletterScanBatchSize)
+			if err != nil {
+				return fmt.Errorf("filter newsletter headers in %q: %w", mailbox, err)
+			}
+		}
+
 		totalMatched := len(filtered)
 		hasMore := totalMatched > limit
 		pageUIDs := filtered
@@ -466,14 +476,101 @@ func buildSearchCriteria(req SearchRequest) (*imap.SearchCriteria, error) {
 	if req.FlaggedOnly {
 		c.Flag = append(c.Flag, imap.FlagFlagged)
 	}
-	if req.NewslettersOnly {
-		// Applied directly in IMAP SEARCH before sorting and slicing to limit.
-		c.Or = append(c.Or, [2]imap.SearchCriteria{
-			{Header: []imap.SearchCriteriaHeaderField{{Key: "List-Unsubscribe", Value: ""}}},
-			{Header: []imap.SearchCriteriaHeaderField{{Key: "List-ID", Value: ""}}},
-		})
-	}
+	// Note: req.NewslettersOnly is intentionally NOT added to IMAP SEARCH criteria.
+	// iCloud's IMAP server crashes with "NO [UNAVAILABLE] Unexpected exception" on
+	// UID SEARCH HEADER queries for List-Unsubscribe or List-ID. Callers filter
+	// newsletter headers client-side via BODY.PEEK[HEADER.FIELDS (LIST-UNSUBSCRIBE LIST-ID)].
 	return c, nil
+}
+
+// newsletterScanBatchSize is the UID batch size used when scanning headers client-side
+// for NewslettersOnly. Kept as a package variable so unit tests can exercise multi-chunk scans.
+var newsletterScanBatchSize = imapBatchSize
+
+func newsletterHeaderSection() *imap.FetchItemBodySection {
+	return &imap.FetchItemBodySection{
+		Specifier:    imap.PartSpecifierHeader,
+		HeaderFields: []string{"LIST-UNSUBSCRIBE", "LIST-ID"},
+		Peek:         true,
+	}
+}
+
+func extractHeaderBytes(msg *imapclient.FetchMessageBuffer, section *imap.FetchItemBodySection) []byte {
+	headerBytes := msg.FindBodySection(section)
+	if len(headerBytes) == 0 && len(msg.BodySection) > 0 {
+		headerBytes = msg.BodySection[0].Bytes
+	}
+	return headerBytes
+}
+
+func hasNewsletterHeaders(headerBytes []byte) bool {
+	if len(headerBytes) == 0 {
+		return false
+	}
+	mh := parseHeaderBlock(headerBytes)
+	listUnsub := strings.TrimSpace(strings.Join(mh.Values("List-Unsubscribe"), ", "))
+	listID := strings.TrimSpace(mh.Get("List-Id"))
+	return listUnsub != "" || listID != ""
+}
+
+// filterNewsletterUIDs filters candidate UIDs client-side by peeking List-Unsubscribe
+// and List-ID headers in batches, preserving candidate order. If stopAfter > 0, scanning
+// stops once at least stopAfter matching UIDs have been collected.
+func filterNewsletterUIDs(
+	ctx context.Context,
+	c *imapclient.Client,
+	candidates []imap.UID,
+	stopAfter int,
+	batchSize int,
+) ([]imap.UID, error) {
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	if batchSize <= 0 {
+		batchSize = imapBatchSize
+	}
+
+	headerSection := newsletterHeaderSection()
+	fetchOpts := &imap.FetchOptions{
+		UID:         true,
+		BodySection: []*imap.FetchItemBodySection{headerSection},
+	}
+
+	matched := make([]imap.UID, 0)
+	for i := 0; i < len(candidates); i += batchSize {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		end := i + batchSize
+		if end > len(candidates) {
+			end = len(candidates)
+		}
+		chunk := candidates[i:end]
+
+		fetched, err := c.Fetch(imap.UIDSetNum(chunk...), fetchOpts).Collect()
+		if err != nil {
+			return nil, err
+		}
+
+		isNews := make(map[imap.UID]bool, len(fetched))
+		for _, msg := range fetched {
+			if hasNewsletterHeaders(extractHeaderBytes(msg, headerSection)) {
+				isNews[msg.UID] = true
+			}
+		}
+
+		// Preserve candidates' descending UID order regardless of IMAP FETCH response order.
+		for _, uid := range chunk {
+			if isNews[uid] {
+				matched = append(matched, uid)
+			}
+		}
+
+		if stopAfter > 0 && len(matched) >= stopAfter {
+			break
+		}
+	}
+	return matched, nil
 }
 
 func parseSearchDate(raw string) (time.Time, error) {
@@ -527,10 +624,7 @@ func buildMessageSummary(mailbox string, msg *imapclient.FetchMessageBuffer, hea
 		summary.Date = msg.InternalDate.UTC().Format(time.RFC3339)
 	}
 
-	headerBytes := msg.FindBodySection(headerSection)
-	if len(headerBytes) == 0 && len(msg.BodySection) > 0 {
-		headerBytes = msg.BodySection[0].Bytes
-	}
+	headerBytes := extractHeaderBytes(msg, headerSection)
 	if len(headerBytes) > 0 {
 		mh := parseHeaderBlock(headerBytes)
 		listUnsub := strings.Join(mh.Values("List-Unsubscribe"), ", ")
