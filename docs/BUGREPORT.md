@@ -3,10 +3,10 @@
 Findings from a single shakedown session (Hermes Agent, CLI, driving the calendar tools end to end):
 
 1. **Transient 400 on event fetch in `calendar_update_event`** — not reproducible; full given/when/then repro in TC1–TC4 below.
-2. **RECURRENCE-ID occurrence-override behavior** — addendum at the end (override mechanics verified correct; one SEQUENCE observation).
-3. **`calendar_move_event` destination write broken (412)** — deterministic failure; workaround used; section at end.
+2. **RECURRENCE-ID occurrence-override behavior** — addendum at the end (override mechanics verified correct; one SEQUENCE observation; open question answered in Round 2 — overrides carry their own sequence/status/transparency/alarms).
+3. **`calendar_move_event` destination write broken (412)** — deterministic failure in pre-2026-12-06-11:51 builds; FIXED and verified in Round 2 (section at end); workaround documented for older builds.
 
-No latency/performance measurements were captured this session; findings are behavioral.
+No latency/performance measurements were captured in Round 1 (findings are behavioral); Round 2 adds server-log latency samples — see the Round 2 section at the end.
 
 The metadata and test cases below document finding 1.
 
@@ -161,7 +161,7 @@ the current wrapper discards both.
 - **Observed:** after the override patch, master `"sequence": 0` (unchanged); etag changed `mxc19xtq` → `mxc19xtr`. Plain (non-occurrence) updates in the same session DID increment sequence (0 → 1 → 2), so the increment logic exists but does not fire on the recurrence_id path (at least not on the master). Follow-up (same session, later): a single-occurrence EXDATE via `calendar_delete_event` DID increment sequence (0 → 1, etag `mxc19xts`) — the inconsistency is specific to the `update_event` recurrence_id path, not occurrence-level writes in general.
 - **Expectation:** RFC 5545 (§3.8.7.4 SEQUENCE; iTIP processing rules) expects the sequence number to increase when calendar data is modified; Apple Calendar increments SEQUENCE on event edits. Sync clients that diff by SEQUENCE could miss the change (etag-based detection still works).
 - **Possible intentional design:** the master VEVENT itself is not modified — a new instance component is added — under that reading, master SEQUENCE staying 0 is defensible. Confirm intent: if unintentional, increment; if intentional, document.
-- **Open question:** does the override VEVENT carry its own SEQUENCE? Not visible in any API response.
+- **Open question:** does the override VEVENT carry its own SEQUENCE? Not visible in any API response. **Answered in Round 2 (2026-12-06, build ①11:51):** yes — `overrides[0].sequence` is returned and was 1 after a single patch of occurrence #2, while the master stayed at 0. The override VEVENT carries its own SEQUENCE.
 
 ### Cross-cutting observation (all calendar tools)
 
@@ -169,10 +169,10 @@ the current wrapper discards both.
 
 ### Shakedown backlog (untested areas)
 
-- status / transparency / alarms on a recurrence_id override — does the override VEVENT support/carry them?
+- status / transparency / alarms on a recurrence_id override — **TESTED in Round 2:** the override carried all three (`status: TENTATIVE`, `transparency: TRANSPARENT`, `alarms: ["-PT15M"]` from `reminder_minutes_list: [15]`) plus its own `sequence: 1`. No issues.
 - Single-occurrence cancel via `calendar_delete_event` recurrence_id (EXDATE path) — TESTED later same session: dry_run previews `action: exclude_instance`; commit writes the EXDATE (visible as `exdates` in `calendar_get_event`), increments SEQUENCE (0→1), returns a new etag; `calendar_list_events` expansion correctly drops the occurrence. No issues found beyond the SEQUENCE inconsistency in finding 2.
 - Recurrence crossing a DST boundary (e.g., a series spanning the March clock change) — untested.
-- Performance: no latency measurements captured this session; findings are behavioral. The only performance-adjacent signal is finding 1's first-call 400, suggesting cold-start cost in the fetch path.
+- Performance: no latency measurements captured in Round 1; findings are behavioral. The only performance-adjient signal is finding 1's first-call 400, suggesting cold-start cost in the fetch path. **Round 2 captured server-log latency samples — see the Round 2 section.**
 
 **Event state update:** the "[MCP Test] Weekly Check-in" series was subsequently deleted in full — dry_run preview (`action: delete_series`) → committed delete → verified 404 on the resource path and 0 matches in a 30-day listing. The EXDATE test above left it at sequence 1 / etag `mxc19xts` before deletion. All test artifacts were subsequently deleted on explicit user instruction (final enumeration across all calendars: 0 matches for "[MCP Test]").
 
@@ -186,6 +186,7 @@ the current wrapper discards both.
 - **Workaround (manual):** Apple Calendar app — iPhone/iPad: Calendar → Calendars → Edit → select the calendar → Delete Calendar; macOS: right-click the calendar in the sidebar → Delete. Deleting a calendar removes all events within it.
 - **Suggested fix (for the coding model, not applied):** add a `calendar_delete` tool wrapping HTTP DELETE on the calendar collection path (DAV semantics), with `dry_run` + confirmation flags consistent with `calendar_delete_event`.
 - **Classification:** capability gap, not a bug in existing behavior.
+- **Round 2 update (2026-12-06, build 11:51):** still no calendar-level lifecycle tool — a targeted tool search for `calendar_delete_calendar` returned no match. The planned dry-run test was moot: the "TikTok" calendar (and "MEH Master Calendar") had already disappeared from the live calendar list (10 → 8 calendars between the 11:30 and 12:00 listings). Nothing tool-observable caused it (the server exposes no calendar-deletion tool); removal happened outside this MCP server. Flagged to the user; not investigated further.
 
 ---
 
@@ -207,4 +208,4 @@ the current wrapper discards both.
 
 **Suggested fix:** send no If/precondition header when creating the new destination resource; surface the iCloud response body in the error (consistent with finding 1 hardening); consider a move dry-run preflight.
 
-**Status:** bug — deterministic failure of a documented tool.
+**Status:** FIXED — verified in Round 2 (2026-12-06, build 11:51): the same move now succeeds with `method: "move"` and the uid preserved (`uid_reassigned=false`, logged server-side; see Round 2 section). The 412 evidence above stands for pre-fix builds; the create+delete workaround is no longer needed. One gap remains: `calendar_move_event` does not support `dry_run` (schema rejects it: "Additional properties are not allowed ('dryRun' was unexpected)"), so the dry-run preflight suggested above is unimplemented.
