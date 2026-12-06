@@ -316,6 +316,25 @@ func startTestCalDAV(t *testing.T) *httptest.Server {
 
 func startTestCardDAV(t *testing.T) *httptest.Server {
 	t.Helper()
+	var mu sync.RWMutex
+	nextETag := 1
+	objects := map[string]string{
+		"/carddavhome/card/seed-contact-1.vcf": strings.Join([]string{
+			"BEGIN:VCARD",
+			"VERSION:3.0",
+			"UID:seed-contact-uid-1",
+			"FN:Seed Contact",
+			"N:Contact;Seed;;;",
+			"ORG:Seed Corp",
+			"EMAIL;TYPE=INTERNET,WORK:seed.contact@example.com",
+			"TEL;TYPE=CELL:+1-555-0100",
+			"END:VCARD",
+		}, "\r\n") + "\r\n",
+	}
+	etags := map[string]string{
+		"/carddavhome/card/seed-contact-1.vcf": `"etag-card-seed-1"`,
+	}
+
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == "PROPFIND" && (r.URL.Path == "/" || r.URL.Path == "/.well-known/carddav"):
@@ -360,6 +379,100 @@ func startTestCardDAV(t *testing.T) *httptest.Server {
     </d:propstat>
   </d:response>
 </d:multistatus>`)
+		case r.Method == "REPORT":
+			prefix := strings.TrimRight(r.URL.Path, "/") + "/"
+			mu.RLock()
+			var buf bytes.Buffer
+			buf.WriteString(`<?xml version="1.0" encoding="utf-8"?>`)
+			buf.WriteString(`<d:multistatus xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav">`)
+			for p, vcf := range objects {
+				if !strings.HasPrefix(p, prefix) {
+					continue
+				}
+				buf.WriteString(`<d:response>`)
+				buf.WriteString(`<d:href>` + xmlEscapeTest(p) + `</d:href>`)
+				buf.WriteString(`<d:propstat><d:prop>`)
+				buf.WriteString(`<d:getetag>` + xmlEscapeTest(etags[p]) + `</d:getetag>`)
+				buf.WriteString(`<card:address-data>` + xmlEscapeTest(vcf) + `</card:address-data>`)
+				buf.WriteString(`</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>`)
+				buf.WriteString(`</d:response>`)
+			}
+			buf.WriteString(`</d:multistatus>`)
+			mu.RUnlock()
+			w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+			w.WriteHeader(http.StatusMultiStatus)
+			_, _ = w.Write(buf.Bytes())
+		case r.Method == http.MethodGet:
+			mu.RLock()
+			vcf, ok := objects[r.URL.Path]
+			etag := etags[r.URL.Path]
+			mu.RUnlock()
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "text/vcard; charset=utf-8")
+			if etag != "" {
+				w.Header().Set("ETag", etag)
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, vcf)
+		case r.Method == http.MethodPut:
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			ifMatch := strings.TrimSpace(r.Header.Get("If-Match"))
+			ifNoneMatch := strings.TrimSpace(r.Header.Get("If-None-Match"))
+
+			mu.Lock()
+			_, existed := objects[r.URL.Path]
+			curETag := etags[r.URL.Path]
+			if ifNoneMatch == "*" && existed {
+				mu.Unlock()
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
+			if ifMatch != "" && ifMatch != "*" {
+				if !strings.HasPrefix(ifMatch, `"`) || !strings.HasSuffix(ifMatch, `"`) || !existed || (curETag != "" && ifMatch != curETag) {
+					mu.Unlock()
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
+				}
+			}
+			nextETag++
+			newETag := fmt.Sprintf(`"etag-card-put-%d"`, nextETag)
+			objects[r.URL.Path] = string(body)
+			etags[r.URL.Path] = newETag
+			mu.Unlock()
+			w.Header().Set("ETag", newETag)
+			if existed {
+				w.WriteHeader(http.StatusNoContent)
+			} else {
+				w.WriteHeader(http.StatusCreated)
+			}
+		case r.Method == http.MethodDelete:
+			ifMatch := strings.TrimSpace(r.Header.Get("If-Match"))
+			mu.Lock()
+			_, existed := objects[r.URL.Path]
+			curETag := etags[r.URL.Path]
+			if !existed {
+				mu.Unlock()
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			if ifMatch != "" && ifMatch != "*" {
+				if !strings.HasPrefix(ifMatch, `"`) || !strings.HasSuffix(ifMatch, `"`) || (curETag != "" && ifMatch != curETag) {
+					mu.Unlock()
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
+				}
+			}
+			delete(objects, r.URL.Path)
+			delete(etags, r.URL.Path)
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -490,8 +603,10 @@ func TestStreamableHTTPEndToEnd(t *testing.T) {
 		t.Fatalf("ListTools count = %d, want 26", len(listRes.Tools))
 	}
 	toolNames := make(map[string]bool, len(listRes.Tools))
+	toolsByName := make(map[string]*mcp.Tool, len(listRes.Tools))
 	for _, tool := range listRes.Tools {
 		toolNames[tool.Name] = true
+		toolsByName[tool.Name] = tool
 		if tool.InputSchema == nil {
 			t.Errorf("tool %q missing InputSchema", tool.Name)
 		}
@@ -510,6 +625,26 @@ func TestStreamableHTTPEndToEnd(t *testing.T) {
 		if !toolNames[expected] {
 			t.Errorf("expected tool %q not registered", expected)
 		}
+	}
+
+	// Verify ToolAnnotations on all 6 Contacts tools.
+	for _, roName := range []string{"contacts_list_address_books", "contacts_search_contacts", "contacts_get_contact"} {
+		tool := toolsByName[roName]
+		if tool == nil || tool.Annotations == nil {
+			t.Fatalf("expected Annotations on %q", roName)
+		}
+		if !tool.Annotations.ReadOnlyHint || !tool.Annotations.IdempotentHint {
+			t.Errorf("expected ReadOnlyHint=true & IdempotentHint=true on %q, got %+v", roName, tool.Annotations)
+		}
+	}
+	for _, nonDestructive := range []string{"contacts_create_contact", "contacts_update_contact"} {
+		tool := toolsByName[nonDestructive]
+		if tool == nil || tool.Annotations == nil || tool.Annotations.DestructiveHint == nil || *tool.Annotations.DestructiveHint {
+			t.Errorf("expected DestructiveHint=false on %q, got %+v", nonDestructive, tool.Annotations)
+		}
+	}
+	if delTool := toolsByName["contacts_delete_contact"]; delTool == nil || delTool.Annotations == nil || delTool.Annotations.DestructiveHint == nil || !*delTool.Annotations.DestructiveHint {
+		t.Errorf("expected DestructiveHint=true on contacts_delete_contact, got %+v", delTool.Annotations)
 	}
 
 	// 4. End-to-end tool calls across Mail, Calendar, and Contacts.
@@ -854,6 +989,8 @@ func TestSafetyKillSwitches(t *testing.T) {
 			{"calendar_delete_calendar", map[string]any{"calendar_path": "/calendars/work/", "confirm_calendar_name": "Work", "dry_run": false}},
 			{"calendar_respond_event", map[string]any{"event_path": "/calendars/home/invite.ics", "response": "accepted"}},
 			{"contacts_create_contact", map[string]any{"full_name": "Jane Doe"}},
+			{"contacts_update_contact", map[string]any{"contact_path": "/carddavhome/card/seed-contact-1.vcf", "title": "Blocked", "dry_run": false}},
+			{"contacts_delete_contact", map[string]any{"contact_path": "/carddavhome/card/seed-contact-1.vcf", "confirm_name": "Seed Contact", "dry_run": false}},
 		} {
 			res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: tc.name, Arguments: tc.args})
 			if err != nil {
@@ -923,6 +1060,51 @@ func TestSafetyKillSwitches(t *testing.T) {
 		}
 		if txt := extractText(t, calDelCalRes); !strings.Contains(txt, `"dry_run":true`) || !strings.Contains(txt, `"deleted":false`) {
 			t.Errorf("unexpected calendar_delete_calendar dry_run output: %s", txt)
+		}
+
+		// dry_run contacts_update_contact still allowed
+		contactUpdateRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name: "contacts_update_contact",
+			Arguments: map[string]any{
+				"contact_path": "/carddavhome/card/seed-contact-1.vcf",
+				"title":        "Preview Director",
+				"dry_run":      true,
+			},
+		})
+		if err != nil {
+			t.Fatalf("CallTool contacts_update_contact dry_run: %v", err)
+		}
+		if contactUpdateRes.IsError {
+			t.Fatalf("expected contacts_update_contact dry_run allowed in read-only mode, got error: %s", extractText(t, contactUpdateRes))
+		}
+		var contactUpdateOut contacts.ContactDetail
+		if err := json.Unmarshal([]byte(extractText(t, contactUpdateRes)), &contactUpdateOut); err != nil {
+			t.Fatalf("unmarshal contacts_update_contact dry_run: %v", err)
+		}
+		if !contactUpdateOut.DryRun || contactUpdateOut.Title != "Preview Director" {
+			t.Errorf("unexpected contacts_update_contact dry_run result: %+v", contactUpdateOut)
+		}
+
+		// dry_run contacts_delete_contact still allowed
+		contactDelRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name: "contacts_delete_contact",
+			Arguments: map[string]any{
+				"contact_path": "/carddavhome/card/seed-contact-1.vcf",
+				"dry_run":      true,
+			},
+		})
+		if err != nil {
+			t.Fatalf("CallTool contacts_delete_contact dry_run: %v", err)
+		}
+		if contactDelRes.IsError {
+			t.Fatalf("expected contacts_delete_contact dry_run allowed in read-only mode, got error: %s", extractText(t, contactDelRes))
+		}
+		var contactDelOut contacts.DeleteContactResult
+		if err := json.Unmarshal([]byte(extractText(t, contactDelRes)), &contactDelOut); err != nil {
+			t.Fatalf("unmarshal contacts_delete_contact dry_run: %v", err)
+		}
+		if contactDelOut.Deleted || !contactDelOut.DryRun || contactDelOut.FullName != "Seed Contact" {
+			t.Errorf("unexpected contacts_delete_contact dry_run result: %+v", contactDelOut)
 		}
 	})
 
@@ -1082,7 +1264,7 @@ func TestToolLoggingTelemetryAndNoPIILeakage(t *testing.T) {
 		Config:   cfg,
 		Mail:     mailSvc,
 		Calendar: calendar.NewService(cfg),
-		Contacts: contacts.NewService(cfg),
+		Contacts: contacts.NewService(cfg, contacts.WithLogger(logger)),
 		Logger:   logger,
 	})
 	ts := httptest.NewServer(handler)
@@ -1201,6 +1383,49 @@ func TestToolLoggingTelemetryAndNoPIILeakage(t *testing.T) {
 		t.Fatalf("calendar_delete_calendar blocked: %v", err)
 	}
 
+	// Contacts calls: search with sensitive query, get contact, dry_run update/delete, and read-only blocked delete with confirm_name.
+	_, err = session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "contacts_search_contacts",
+		Arguments: map[string]any{
+			"query": "secret-contact-query",
+		},
+	})
+	if err != nil {
+		t.Fatalf("contacts_search_contacts: %v", err)
+	}
+
+	_, err = session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "contacts_get_contact",
+		Arguments: map[string]any{"contact_path": "/carddavhome/card/seed-contact-1.vcf"},
+	})
+	if err != nil {
+		t.Fatalf("contacts_get_contact: %v", err)
+	}
+
+	_, err = session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "contacts_update_contact",
+		Arguments: map[string]any{
+			"contact_path": "/carddavhome/card/seed-contact-1.vcf",
+			"note":         "Secret Private Contact Note",
+			"dry_run":      true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("contacts_update_contact dry_run: %v", err)
+	}
+
+	_, err = session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "contacts_delete_contact",
+		Arguments: map[string]any{
+			"contact_path": "/carddavhome/card/seed-contact-1.vcf",
+			"confirm_name": "Secret Contact Confirm",
+			"dry_run":      false,
+		},
+	})
+	if err != nil {
+		t.Fatalf("contacts_delete_contact blocked: %v", err)
+	}
+
 	logs := logBuf.String()
 
 	// Verify every mcp tool call log line carries a correlation request_id.
@@ -1231,6 +1456,12 @@ func TestToolLoggingTelemetryAndNoPIILeakage(t *testing.T) {
 		"tool=calendar_respond_event",
 		"tool=calendar_move_event",
 		"tool=calendar_delete_calendar",
+		"tool=contacts_search_contacts",
+		"tool=contacts_get_contact",
+		"tool=contacts_update_contact",
+		"tool=contacts_delete_contact",
+		"error_kind=read_only",
+		"has_confirm_name=true",
 		"move_method=dry_run",
 		"outcome=ok",
 		"outcome=blocked",
@@ -1261,6 +1492,11 @@ func TestToolLoggingTelemetryAndNoPIILeakage(t *testing.T) {
 		"boss@example.com",
 		"private-attendee@example.com",
 		"Secret Calendar Confirm",
+		"secret-contact-query",
+		"Seed Contact",
+		"seed.contact@example.com",
+		"Secret Private Contact Note",
+		"Secret Contact Confirm",
 		"Work",
 		"test-bearer-token",
 		pass,
@@ -1338,5 +1574,388 @@ func TestStatefulSessionToolCallsGetDistinctRequestIDs(t *testing.T) {
 	}
 	if ids[0] == "" || ids[1] == "" || ids[0] == ids[1] {
 		t.Errorf("expected distinct per-call request_ids in stateful mode, got %v", ids)
+	}
+}
+
+func TestContactsEndToEndCRUDAndTelemetry(t *testing.T) {
+	email := "alice@icloud.com"
+	pass := "app-secret"
+	imapAddr := startTestIMAP(t, email, pass)
+	calTS := startTestCalDAV(t)
+	cardTS := startTestCardDAV(t)
+
+	cfg := config.Config{
+		Email:       email,
+		AppPassword: pass,
+		FromEmail:   email,
+		HTTPAddr:    "127.0.0.1:18420",
+		AuthToken:   "test-bearer-token",
+		Stateless:   true,
+		IMAPAddr:    imapAddr,
+		SMTPHost:    "127.0.0.1",
+		SMTPPort:    587,
+		CalDAVURL:   calTS.URL,
+		CardDAVURL:  cardTS.URL,
+		OpTimeout:   10 * time.Second,
+	}
+
+	var logBuf syncBuffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	mailSvc := mail.NewService(cfg, mail.WithIMAPDialFunc(func(_ context.Context, addr string) (*imapclient.Client, error) {
+		return imapclient.DialInsecure(addr, nil)
+	}))
+	handler := NewHTTPHandler(Deps{
+		Config:   cfg,
+		Mail:     mailSvc,
+		Calendar: calendar.NewService(cfg, calendar.WithLogger(logger)),
+		Contacts: contacts.NewService(cfg, contacts.WithLogger(logger)),
+		Logger:   logger,
+	})
+	ts := httptest.NewServer(handler)
+	t.Cleanup(ts.Close)
+
+	session := connectMCPClient(t, ts.URL+"/mcp", "test-bearer-token")
+	ctx := context.Background()
+
+	// 1. Create 3 contacts in Acme Labs for pagination + CRUD tests.
+	var aliceCreated contacts.ContactDetail
+	for _, spec := range []struct {
+		given    string
+		family   string
+		email    string
+		phone    string
+		birthday string
+		note     string
+	}{
+		{"Alice", "Alpha", "alice.alpha@acmelabs.example", "+1-555-0101", "--05-15", "VIP engineering lead"},
+		{"Bob", "Beta", "bob.beta@acmelabs.example", "+1-555-0102", "1988-09-20", "Design partner"},
+		{"Carol", "Gamma", "carol.gamma@acmelabs.example", "+1-555-0103", "", "Operations contact"},
+	} {
+		args := map[string]any{
+			"given_name":   spec.given,
+			"family_name":  spec.family,
+			"organization": "Acme Labs",
+			"emails":       []map[string]any{{"type": "WORK", "value": spec.email}},
+			"phones":       []map[string]any{{"type": "mobile", "value": spec.phone}},
+			"note":         spec.note,
+		}
+		if spec.birthday != "" {
+			args["birthday"] = spec.birthday
+		}
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "contacts_create_contact",
+			Arguments: args,
+		})
+		if err != nil {
+			t.Fatalf("CallTool contacts_create_contact (%s): %v", spec.given, err)
+		}
+		if res.IsError {
+			t.Fatalf("contacts_create_contact (%s) IsError: %s", spec.given, extractText(t, res))
+		}
+		var created contacts.ContactDetail
+		if err := json.Unmarshal([]byte(extractText(t, res)), &created); err != nil {
+			t.Fatalf("unmarshal contacts_create_contact: %v", err)
+		}
+		if created.ContactPath == "" || created.UID == "" || created.ETag == "" {
+			t.Fatalf("created contact missing path/uid/etag: %+v", created)
+		}
+		if spec.given == "Alice" {
+			aliceCreated = created
+		}
+	}
+
+	// 2. Search with pagination (limit=2, offset=0 then offset=2).
+	page1Res, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "contacts_search_contacts",
+		Arguments: map[string]any{
+			"query":  "Acme Labs",
+			"limit":  2,
+			"offset": 0,
+		},
+	})
+	if err != nil || page1Res.IsError {
+		t.Fatalf("contacts_search_contacts page 1 failed: err=%v res=%+v", err, page1Res)
+	}
+	var page1 contacts.SearchContactsResult
+	if err := json.Unmarshal([]byte(extractText(t, page1Res)), &page1); err != nil {
+		t.Fatalf("unmarshal search page 1: %v", err)
+	}
+	if page1.Count != 2 || page1.TotalMatched != 3 || !page1.HasMore || page1.NextOffset != 2 {
+		t.Fatalf("unexpected page 1 pagination: %+v", page1)
+	}
+	if page1.Contacts[0].FullName != "Alice Alpha" || page1.Contacts[1].FullName != "Bob Beta" {
+		t.Errorf("unexpected page 1 contacts: %+v", page1.Contacts)
+	}
+
+	page2Res, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "contacts_search_contacts",
+		Arguments: map[string]any{
+			"query":  "Acme Labs",
+			"limit":  2,
+			"offset": page1.NextOffset,
+		},
+	})
+	if err != nil || page2Res.IsError {
+		t.Fatalf("contacts_search_contacts page 2 failed: err=%v res=%+v", err, page2Res)
+	}
+	var page2 contacts.SearchContactsResult
+	if err := json.Unmarshal([]byte(extractText(t, page2Res)), &page2); err != nil {
+		t.Fatalf("unmarshal search page 2: %v", err)
+	}
+	if page2.Count != 1 || page2.TotalMatched != 3 || page2.HasMore || page2.NextOffset != 0 {
+		t.Fatalf("unexpected page 2 pagination: %+v", page2)
+	}
+	if page2.Contacts[0].FullName != "Carol Gamma" {
+		t.Errorf("unexpected page 2 contact: %+v", page2.Contacts[0])
+	}
+
+	// 3. Get contact by path and by UID.
+	getByPathRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "contacts_get_contact",
+		Arguments: map[string]any{"contact_path": aliceCreated.ContactPath},
+	})
+	if err != nil || getByPathRes.IsError {
+		t.Fatalf("contacts_get_contact by path failed: err=%v res=%+v", err, getByPathRes)
+	}
+	var gotByPath contacts.ContactDetail
+	if err := json.Unmarshal([]byte(extractText(t, getByPathRes)), &gotByPath); err != nil {
+		t.Fatalf("unmarshal get by path: %v", err)
+	}
+	if gotByPath.FullName != "Alice Alpha" || gotByPath.Birthday != "--05-15" || gotByPath.UID != aliceCreated.UID {
+		t.Errorf("unexpected get by path detail: %+v", gotByPath)
+	}
+
+	getByUIDRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "contacts_get_contact",
+		Arguments: map[string]any{"uid": aliceCreated.UID},
+	})
+	if err != nil || getByUIDRes.IsError {
+		t.Fatalf("contacts_get_contact by uid failed: err=%v res=%+v", err, getByUIDRes)
+	}
+	var gotByUID contacts.ContactDetail
+	if err := json.Unmarshal([]byte(extractText(t, getByUIDRes)), &gotByUID); err != nil {
+		t.Fatalf("unmarshal get by uid: %v", err)
+	}
+	if gotByUID.ContactPath != aliceCreated.ContactPath || gotByUID.FullName != "Alice Alpha" {
+		t.Errorf("unexpected get by uid detail: %+v", gotByUID)
+	}
+
+	// 4. Update contact: dry_run preview, real update with ETag, stale ETag conflict, and no-op validation error.
+	dryUpdateRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "contacts_update_contact",
+		Arguments: map[string]any{
+			"contact_path": aliceCreated.ContactPath,
+			"etag":         aliceCreated.ETag,
+			"dry_run":      true,
+			"title":        "Staff Engineer Preview",
+		},
+	})
+	if err != nil || dryUpdateRes.IsError {
+		t.Fatalf("contacts_update_contact dry_run failed: err=%v res=%+v", err, dryUpdateRes)
+	}
+	var dryUpdated contacts.ContactDetail
+	if err := json.Unmarshal([]byte(extractText(t, dryUpdateRes)), &dryUpdated); err != nil {
+		t.Fatalf("unmarshal dry update: %v", err)
+	}
+	if !dryUpdated.DryRun || dryUpdated.Title != "Staff Engineer Preview" || dryUpdated.ETag != aliceCreated.ETag {
+		t.Errorf("unexpected dry_run update detail: %+v", dryUpdated)
+	}
+
+	// Verify server copy was untouched by dry_run.
+	afterDryGetRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "contacts_get_contact",
+		Arguments: map[string]any{"contact_path": aliceCreated.ContactPath},
+	})
+	if err != nil || afterDryGetRes.IsError {
+		t.Fatalf("get after dry_run failed: err=%v", err)
+	}
+	var afterDry contacts.ContactDetail
+	if err := json.Unmarshal([]byte(extractText(t, afterDryGetRes)), &afterDry); err != nil {
+		t.Fatalf("unmarshal get after dry_run: %v", err)
+	}
+	if afterDry.Title != "" || afterDry.ETag != aliceCreated.ETag {
+		t.Errorf("dry_run unexpectedly mutated contact: %+v", afterDry)
+	}
+
+	// Real update with matching ETag.
+	realUpdateRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "contacts_update_contact",
+		Arguments: map[string]any{
+			"contact_path": aliceCreated.ContactPath,
+			"etag":         aliceCreated.ETag,
+			"title":        "Principal Engineer",
+		},
+	})
+	if err != nil || realUpdateRes.IsError {
+		t.Fatalf("contacts_update_contact real failed: err=%v res=%+v", err, realUpdateRes)
+	}
+	var realUpdated contacts.ContactDetail
+	if err := json.Unmarshal([]byte(extractText(t, realUpdateRes)), &realUpdated); err != nil {
+		t.Fatalf("unmarshal real update: %v", err)
+	}
+	if realUpdated.DryRun || realUpdated.Title != "Principal Engineer" || realUpdated.ETag == "" || realUpdated.ETag == aliceCreated.ETag {
+		t.Errorf("unexpected real update detail: %+v (old etag %q)", realUpdated, aliceCreated.ETag)
+	}
+
+	// Stale ETag must fail with conflict.
+	staleUpdateRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "contacts_update_contact",
+		Arguments: map[string]any{
+			"contact_path": aliceCreated.ContactPath,
+			"etag":         aliceCreated.ETag, // stale
+			"title":        "Should Conflict",
+		},
+	})
+	if err != nil {
+		t.Fatalf("stale update protocol error: %v", err)
+	}
+	if !staleUpdateRes.IsError {
+		t.Fatalf("expected stale ETag update to fail, got: %s", extractText(t, staleUpdateRes))
+	}
+
+	// No-op update (no fields) must fail with validation error.
+	noopUpdateRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "contacts_update_contact",
+		Arguments: map[string]any{
+			"contact_path": aliceCreated.ContactPath,
+		},
+	})
+	if err != nil {
+		t.Fatalf("no-op update protocol error: %v", err)
+	}
+	if !noopUpdateRes.IsError {
+		t.Fatalf("expected no-op update to fail, got: %s", extractText(t, noopUpdateRes))
+	}
+
+	// 5. Delete contact: missing confirm_name, collection path refusal, dry_run preview, and confirmed delete with ETag.
+	noConfirmDelRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "contacts_delete_contact",
+		Arguments: map[string]any{
+			"contact_path": aliceCreated.ContactPath,
+			"dry_run":      false,
+		},
+	})
+	if err != nil {
+		t.Fatalf("delete without confirm protocol error: %v", err)
+	}
+	if !noConfirmDelRes.IsError {
+		t.Fatalf("expected delete without confirm_name to fail, got: %s", extractText(t, noConfirmDelRes))
+	}
+
+	collectionDelRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "contacts_delete_contact",
+		Arguments: map[string]any{
+			"contact_path": "/carddavhome/card/",
+			"confirm_name": "iCloud Contacts",
+			"dry_run":      false,
+		},
+	})
+	if err != nil {
+		t.Fatalf("collection delete protocol error: %v", err)
+	}
+	if !collectionDelRes.IsError {
+		t.Fatalf("expected collection path delete to fail, got: %s", extractText(t, collectionDelRes))
+	}
+
+	dryDelRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "contacts_delete_contact",
+		Arguments: map[string]any{
+			"uid":     aliceCreated.UID,
+			"dry_run": true,
+		},
+	})
+	if err != nil || dryDelRes.IsError {
+		t.Fatalf("contacts_delete_contact dry_run failed: err=%v res=%+v", err, dryDelRes)
+	}
+	var dryDel contacts.DeleteContactResult
+	if err := json.Unmarshal([]byte(extractText(t, dryDelRes)), &dryDel); err != nil {
+		t.Fatalf("unmarshal dry_run delete: %v", err)
+	}
+	if dryDel.Deleted || !dryDel.DryRun || dryDel.FullName != "Alice Alpha" || dryDel.ETag != realUpdated.ETag {
+		t.Errorf("unexpected dry_run delete result: %+v", dryDel)
+	}
+
+	confirmedDelRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "contacts_delete_contact",
+		Arguments: map[string]any{
+			"contact_path": aliceCreated.ContactPath,
+			"confirm_name": "alice alpha",
+			"etag":         realUpdated.ETag,
+			"dry_run":      false,
+		},
+	})
+	if err != nil || confirmedDelRes.IsError {
+		t.Fatalf("contacts_delete_contact confirmed failed: err=%v res=%+v", err, confirmedDelRes)
+	}
+	var confirmedDel contacts.DeleteContactResult
+	if err := json.Unmarshal([]byte(extractText(t, confirmedDelRes)), &confirmedDel); err != nil {
+		t.Fatalf("unmarshal confirmed delete: %v", err)
+	}
+	if !confirmedDel.Deleted || confirmedDel.DryRun || confirmedDel.FullName != "Alice Alpha" {
+		t.Errorf("unexpected confirmed delete result: %+v", confirmedDel)
+	}
+
+	// Verify deleted contact now returns not_found.
+	afterDelGetRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "contacts_get_contact",
+		Arguments: map[string]any{"contact_path": aliceCreated.ContactPath},
+	})
+	if err != nil {
+		t.Fatalf("get after delete protocol error: %v", err)
+	}
+	if !afterDelGetRes.IsError {
+		t.Fatalf("expected deleted contact get to fail, got: %s", extractText(t, afterDelGetRes))
+	}
+
+	// 6. Verify structured telemetry and zero-PII logs.
+	logs := logBuf.String()
+	for _, want := range []string{
+		"tool=contacts_create_contact",
+		"tool=contacts_search_contacts",
+		"tool=contacts_get_contact",
+		"tool=contacts_update_contact",
+		"tool=contacts_delete_contact",
+		"error_kind=conflict",
+		"error_kind=validation",
+		"error_kind=confirmation_required",
+		"error_kind=not_found",
+		"total_matched=3",
+		"has_more=true",
+		"offset=2",
+		"include_groups=false",
+		"warning_count=0",
+		"has_etag=true",
+		"dry_run=true",
+		"has_confirm_name=true",
+		"deleted=true",
+	} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("expected logs to contain %q\nfull logs:\n%s", want, logs)
+		}
+	}
+
+	for _, forbidden := range []string{
+		"Alice Alpha",
+		"alice alpha",
+		"Bob Beta",
+		"Carol Gamma",
+		"Seed Contact",
+		"alice.alpha@acmelabs.example",
+		"bob.beta@acmelabs.example",
+		"carol.gamma@acmelabs.example",
+		"seed.contact@example.com",
+		"+1-555-0101",
+		"Acme Labs",
+		"VIP engineering lead",
+		"Staff Engineer Preview",
+		"Principal Engineer",
+		"iCloud Contacts",
+		"test-bearer-token",
+		pass,
+	} {
+		if strings.Contains(logs, forbidden) {
+			t.Errorf("sensitive value %q leaked into logs!\nfull logs:\n%s", forbidden, logs)
+		}
 	}
 }

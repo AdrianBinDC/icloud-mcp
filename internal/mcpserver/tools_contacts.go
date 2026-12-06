@@ -11,9 +11,11 @@ import (
 type listAddressBooksArgs struct{}
 
 type searchContactsArgs struct {
-	Query           string `json:"query,omitempty" jsonschema:"Optional search text (case-insensitive across name, email, org, nickname, note, and phone digits)"`
+	Query           string `json:"query,omitempty" jsonschema:"Optional multi-token search text (case-insensitive across name, email, org, title, address, URL, categories, nickname, note, and phone digits)"`
 	AddressBookPath string `json:"address_book_path,omitempty" jsonschema:"Optional CardDAV address book path; searches all address books if omitted"`
-	Limit           int    `json:"limit,omitempty" jsonschema:"Maximum contacts to return (default 50, max 200)"`
+	Limit           int    `json:"limit,omitempty" jsonschema:"Maximum contacts to return per page (default 50, max 200)"`
+	Offset          int    `json:"offset,omitempty" jsonschema:"Zero-based pagination offset into sorted matches (default 0)"`
+	IncludeGroups   bool   `json:"include_groups,omitempty" jsonschema:"Include Apple Contacts group/list vCards (default false)"`
 }
 
 type getContactArgs struct {
@@ -23,7 +25,7 @@ type getContactArgs struct {
 }
 
 type labeledValueArg struct {
-	Type  string `json:"type,omitempty" jsonschema:"Standard type such as WORK, HOME, CELL, OTHER"`
+	Type  string `json:"type,omitempty" jsonschema:"Standard type such as WORK, HOME, CELL (or mobile), FAX, OTHER"`
 	Label string `json:"label,omitempty" jsonschema:"Optional custom label"`
 	Value string `json:"value" jsonschema:"Email address or phone number"`
 }
@@ -52,13 +54,15 @@ type createContactArgs struct {
 	Emails          []labeledValueArg  `json:"emails,omitempty" jsonschema:"Email addresses"`
 	Phones          []labeledValueArg  `json:"phones,omitempty" jsonschema:"Phone numbers"`
 	Addresses       []postalAddressArg `json:"addresses,omitempty" jsonschema:"Postal addresses"`
-	Birthday        string             `json:"birthday,omitempty" jsonschema:"Birthday in YYYY-MM-DD format"`
+	Birthday        string             `json:"birthday,omitempty" jsonschema:"Birthday in YYYY-MM-DD or --MM-DD for yearless birthday"`
 	URLs            []string           `json:"urls,omitempty" jsonschema:"Websites / URLs"`
 	Note            string             `json:"note,omitempty" jsonschema:"Contact notes"`
 }
 
 type updateContactArgs struct {
 	ContactPath  string             `json:"contact_path" jsonschema:"CardDAV resource path of the contact (.vcf) to patch"`
+	ETag         string             `json:"etag,omitempty" jsonschema:"Optional ETag for optimistic-concurrency locking (prevents overwriting concurrent edits)"`
+	DryRun       bool               `json:"dry_run,omitempty" jsonschema:"If true, preview the patched contact without writing to iCloud (allowed in read-only mode)"`
 	GivenName    *string            `json:"given_name,omitempty" jsonschema:"Updated first / given name"`
 	FamilyName   *string            `json:"family_name,omitempty" jsonschema:"Updated last / family name"`
 	MiddleName   *string            `json:"middle_name,omitempty" jsonschema:"Updated middle name"`
@@ -68,16 +72,32 @@ type updateContactArgs struct {
 	Nickname     *string            `json:"nickname,omitempty" jsonschema:"Updated nickname"`
 	Organization *string            `json:"organization,omitempty" jsonschema:"Updated company / organization"`
 	Title        *string            `json:"title,omitempty" jsonschema:"Updated job title"`
-	Emails       []labeledValueArg  `json:"emails,omitempty" jsonschema:"Replacement email list (omit to leave unchanged, empty array to clear)"`
-	Phones       []labeledValueArg  `json:"phones,omitempty" jsonschema:"Replacement phone list (omit to leave unchanged, empty array to clear)"`
-	Addresses    []postalAddressArg `json:"addresses,omitempty" jsonschema:"Replacement postal address list (omit to leave unchanged, empty array to clear)"`
-	Birthday     *string            `json:"birthday,omitempty" jsonschema:"Updated birthday (YYYY-MM-DD; empty string clears)"`
-	URLs         []string           `json:"urls,omitempty" jsonschema:"Replacement URLs (omit to leave unchanged, empty array to clear)"`
+	Emails       []labeledValueArg  `json:"emails,omitempty" jsonschema:"Replacement email list (replaces full list; omit to leave unchanged, empty array to clear)"`
+	Phones       []labeledValueArg  `json:"phones,omitempty" jsonschema:"Replacement phone list (replaces full list; omit to leave unchanged, empty array to clear)"`
+	Addresses    []postalAddressArg `json:"addresses,omitempty" jsonschema:"Replacement postal address list (replaces full list; omit to leave unchanged, empty array to clear)"`
+	Birthday     *string            `json:"birthday,omitempty" jsonschema:"Updated birthday (YYYY-MM-DD or --MM-DD for yearless birthday; empty string clears)"`
+	URLs         []string           `json:"urls,omitempty" jsonschema:"Replacement URLs (replaces full list; omit to leave unchanged, empty array to clear)"`
 	Note         *string            `json:"note,omitempty" jsonschema:"Updated notes (empty string clears)"`
 }
 
 type deleteContactArgs struct {
-	ContactPath string `json:"contact_path" jsonschema:"CardDAV resource path of the contact (.vcf) to delete"`
+	ContactPath     string `json:"contact_path,omitempty" jsonschema:"Direct CardDAV resource path of the contact (.vcf); omit when identifying by uid"`
+	AddressBookPath string `json:"address_book_path,omitempty" jsonschema:"Optional CardDAV address book path when looking up by uid"`
+	UID             string `json:"uid,omitempty" jsonschema:"Contact UID to locate and delete when contact_path is omitted"`
+	ConfirmName     string `json:"confirm_name,omitempty" jsonschema:"Required when dry_run=false: must match the contact's full_name (case-insensitive) after user confirmation"`
+	DryRun          bool   `json:"dry_run,omitempty" jsonschema:"Recommended true first: preview target contact metadata without deleting (allowed in read-only mode)"`
+	ETag            string `json:"etag,omitempty" jsonschema:"Optional ETag for optimistic-concurrency locking (prevents deleting a concurrently modified contact)"`
+}
+
+func boolPtr(v bool) *bool {
+	return &v
+}
+
+func recordContactsError(meta *toolMeta, err error) {
+	if err == nil || meta == nil {
+		return
+	}
+	meta.Add(slog.String("error_kind", contacts.ErrorKind(err)))
 }
 
 func mapLabeledValues(in []labeledValueArg) []contacts.LabeledValue {
@@ -143,12 +163,17 @@ func registerContactsTools(srv *mcp.Server, deps Deps) {
 	addLoggedTool(srv, deps, &mcp.Tool{
 		Name:        "contacts_list_address_books",
 		Description: "List all Apple iCloud Contacts CardDAV address books.",
+		Annotations: &mcp.ToolAnnotations{
+			ReadOnlyHint:   true,
+			IdempotentHint: true,
+		},
 	}, func(ctx context.Context, _ listAddressBooksArgs, meta *toolMeta) (any, error) {
 		ctx, cancel := withOpTimeout(ctx, deps.Config)
 		defer cancel()
 
 		books, err := deps.Contacts.ListAddressBooks(ctx)
 		if err != nil {
+			recordContactsError(meta, err)
 			return nil, err
 		}
 		if books == nil {
@@ -160,7 +185,11 @@ func registerContactsTools(srv *mcp.Server, deps Deps) {
 
 	addLoggedTool(srv, deps, &mcp.Tool{
 		Name:        "contacts_search_contacts",
-		Description: "Search Apple iCloud Contacts by name, email, organization, note, or phone digits.",
+		Description: "Search Apple iCloud Contacts using case-insensitive multi-token matching across name, email, org, title, address, URL, categories, note, and phone digits. Returns paginated results (total_matched, has_more, next_offset) and any per-address-book warnings.",
+		Annotations: &mcp.ToolAnnotations{
+			ReadOnlyHint:   true,
+			IdempotentHint: true,
+		},
 	}, func(ctx context.Context, args searchContactsArgs, meta *toolMeta) (any, error) {
 		ctx, cancel := withOpTimeout(ctx, deps.Config)
 		defer cancel()
@@ -168,25 +197,37 @@ func registerContactsTools(srv *mcp.Server, deps Deps) {
 		meta.Add(slog.Bool("has_query", args.Query != ""))
 		meta.Add(slog.Bool("all_address_books", args.AddressBookPath == ""))
 		meta.Add(slog.Int("limit", args.Limit))
+		meta.Add(slog.Int("offset", args.Offset))
+		meta.Add(slog.Bool("include_groups", args.IncludeGroups))
 
 		res, err := deps.Contacts.SearchContacts(ctx, contacts.SearchContactsRequest{
 			Query:           args.Query,
 			AddressBookPath: args.AddressBookPath,
 			Limit:           args.Limit,
+			Offset:          args.Offset,
+			IncludeGroups:   args.IncludeGroups,
 		})
 		if err != nil {
+			recordContactsError(meta, err)
 			return nil, err
 		}
 		if res.Contacts == nil {
 			res.Contacts = []contacts.ContactSummary{}
 		}
 		meta.Add(slog.Int("result_count", len(res.Contacts)))
+		meta.Add(slog.Int("total_matched", res.TotalMatched))
+		meta.Add(slog.Bool("has_more", res.HasMore))
+		meta.Add(slog.Int("warning_count", len(res.Warnings)))
 		return res, nil
 	})
 
 	addLoggedTool(srv, deps, &mcp.Tool{
 		Name:        "contacts_get_contact",
 		Description: "Fetch full vCard details for a single iCloud Contact by contact_path or uid.",
+		Annotations: &mcp.ToolAnnotations{
+			ReadOnlyHint:   true,
+			IdempotentHint: true,
+		},
 	}, func(ctx context.Context, args getContactArgs, meta *toolMeta) (any, error) {
 		ctx, cancel := withOpTimeout(ctx, deps.Config)
 		defer cancel()
@@ -199,6 +240,7 @@ func registerContactsTools(srv *mcp.Server, deps Deps) {
 			UID:             args.UID,
 		})
 		if err != nil {
+			recordContactsError(meta, err)
 			return nil, err
 		}
 		meta.Add(slog.Bool("has_photo", detail.HasPhoto))
@@ -209,19 +251,23 @@ func registerContactsTools(srv *mcp.Server, deps Deps) {
 
 	addLoggedTool(srv, deps, &mcp.Tool{
 		Name:        "contacts_create_contact",
-		Description: "Create a new vCard 3.0 contact in Apple iCloud Contacts via CardDAV.",
+		Description: "Create a new vCard 3.0 contact in Apple iCloud Contacts via CardDAV. Search with contacts_search_contacts first to avoid creating duplicates.",
+		Annotations: &mcp.ToolAnnotations{
+			DestructiveHint: boolPtr(false),
+		},
 	}, func(ctx context.Context, args createContactArgs, meta *toolMeta) (any, error) {
 		meta.Add(slog.Int("email_count", len(args.Emails)))
 		meta.Add(slog.Int("phone_count", len(args.Phones)))
 		meta.Add(slog.Int("address_count", len(args.Addresses)))
 
 		if err := checkWritable(deps.Config); err != nil {
+			recordContactsError(meta, contacts.ErrReadOnly)
 			return nil, err
 		}
 		ctx, cancel := withOpTimeout(ctx, deps.Config)
 		defer cancel()
 
-		return deps.Contacts.CreateContact(ctx, contacts.CreateContactRequest{
+		detail, err := deps.Contacts.CreateContact(ctx, contacts.CreateContactRequest{
 			AddressBookPath: args.AddressBookPath,
 			GivenName:       args.GivenName,
 			FamilyName:      args.FamilyName,
@@ -239,22 +285,37 @@ func registerContactsTools(srv *mcp.Server, deps Deps) {
 			URLs:            args.URLs,
 			Note:            args.Note,
 		})
+		if err != nil {
+			recordContactsError(meta, err)
+			return nil, err
+		}
+		return detail, nil
 	})
 
 	addLoggedTool(srv, deps, &mcp.Tool{
 		Name:        "contacts_update_contact",
-		Description: "Non-destructively patch an existing iCloud Contact while preserving PHOTO, UID, and Apple X-AB* properties.",
+		Description: "Non-destructively patch an existing iCloud Contact while preserving PHOTO, UID, and Apple X-AB* properties. WARNING: emails, phones, addresses, and urls replace the full list when provided — call contacts_get_contact first to append without losing existing entries. Supports etag optimistic-concurrency locking and dry_run preview (allowed in read-only mode).",
+		Annotations: &mcp.ToolAnnotations{
+			DestructiveHint: boolPtr(false),
+		},
 	}, func(ctx context.Context, args updateContactArgs, meta *toolMeta) (any, error) {
 		meta.Add(slog.Int("fields_updated", countUpdatedContactFields(args)))
+		meta.Add(slog.Bool("has_etag", args.ETag != ""))
+		meta.Add(slog.Bool("dry_run", args.DryRun))
 
-		if err := checkWritable(deps.Config); err != nil {
-			return nil, err
+		if !args.DryRun {
+			if err := checkWritable(deps.Config); err != nil {
+				recordContactsError(meta, contacts.ErrReadOnly)
+				return nil, err
+			}
 		}
 		ctx, cancel := withOpTimeout(ctx, deps.Config)
 		defer cancel()
 
-		return deps.Contacts.UpdateContact(ctx, contacts.UpdateContactRequest{
+		detail, err := deps.Contacts.UpdateContact(ctx, contacts.UpdateContactRequest{
 			ContactPath:  args.ContactPath,
+			ETag:         args.ETag,
+			DryRun:       args.DryRun,
 			GivenName:    args.GivenName,
 			FamilyName:   args.FamilyName,
 			MiddleName:   args.MiddleName,
@@ -271,20 +332,47 @@ func registerContactsTools(srv *mcp.Server, deps Deps) {
 			URLs:         args.URLs,
 			Note:         args.Note,
 		})
+		if err != nil {
+			recordContactsError(meta, err)
+			return nil, err
+		}
+		return detail, nil
 	})
 
 	addLoggedTool(srv, deps, &mcp.Tool{
 		Name:        "contacts_delete_contact",
-		Description: "Delete an iCloud Contact by its CardDAV contact_path.",
-	}, func(ctx context.Context, args deleteContactArgs, _ *toolMeta) (any, error) {
-		if err := checkWritable(deps.Config); err != nil {
-			return nil, err
+		Description: "DESTRUCTIVE: Delete an iCloud Contact by contact_path or uid. Never call with dry_run=false without explicit user instruction. Always preview with dry_run=true first (allowed in read-only mode), confirm with the user, and pass confirm_name matching the contact's full_name. Refuses deleting collection paths and Apple Contacts group cards; supports ETag locking.",
+		Annotations: &mcp.ToolAnnotations{
+			DestructiveHint: boolPtr(true),
+		},
+	}, func(ctx context.Context, args deleteContactArgs, meta *toolMeta) (any, error) {
+		meta.Add(slog.Bool("dry_run", args.DryRun))
+		meta.Add(slog.Bool("by_uid", args.ContactPath == "" && args.UID != ""))
+		meta.Add(slog.Bool("has_etag", args.ETag != ""))
+		meta.Add(slog.Bool("has_confirm_name", args.ConfirmName != ""))
+
+		if !args.DryRun {
+			if err := checkWritable(deps.Config); err != nil {
+				recordContactsError(meta, contacts.ErrReadOnly)
+				return nil, err
+			}
 		}
 		ctx, cancel := withOpTimeout(ctx, deps.Config)
 		defer cancel()
 
-		return deps.Contacts.DeleteContact(ctx, contacts.DeleteContactRequest{
-			ContactPath: args.ContactPath,
+		res, err := deps.Contacts.DeleteContact(ctx, contacts.DeleteContactRequest{
+			ContactPath:     args.ContactPath,
+			AddressBookPath: args.AddressBookPath,
+			UID:             args.UID,
+			ConfirmName:     args.ConfirmName,
+			DryRun:          args.DryRun,
+			ETag:            args.ETag,
 		})
+		if err != nil {
+			recordContactsError(meta, err)
+			return nil, err
+		}
+		meta.Add(slog.Bool("deleted", res.Deleted))
+		return res, nil
 	})
 }
