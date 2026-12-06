@@ -3,25 +3,52 @@ package contacts
 import (
 	"context"
 	"fmt"
+	"log/slog"
+	"net/http"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/emersion/go-vcard"
+	"github.com/emersion/go-webdav"
 	"github.com/emersion/go-webdav/carddav"
 	"github.com/google/uuid"
 )
 
 const (
-	defaultSearchLimit = 50
-	maxSearchLimit     = 200
+	defaultSearchLimit        = 50
+	maxSearchLimit            = 200
+	maxAddressBookConcurrency = 4
 )
 
-// SearchContactsRequest specifies filters for searching contacts.
+var searchAddressDataProps = []string{
+	vcard.FieldVersion,
+	vcard.FieldUID,
+	vcard.FieldFormattedName,
+	vcard.FieldName,
+	vcard.FieldNickname,
+	vcard.FieldOrganization,
+	vcard.FieldTitle,
+	vcard.FieldEmail,
+	vcard.FieldTelephone,
+	vcard.FieldAddress,
+	vcard.FieldURL,
+	vcard.FieldNote,
+	vcard.FieldCategories,
+	vcard.FieldKind,
+	fieldAppleABLabel,
+	fieldAppleShowAs,
+	fieldAppleKind,
+}
+
+// SearchContactsRequest specifies filters and pagination for searching contacts.
 type SearchContactsRequest struct {
 	Query           string `json:"query,omitempty"`
 	AddressBookPath string `json:"address_book_path,omitempty"`
 	Limit           int    `json:"limit,omitempty"`
+	Offset          int    `json:"offset,omitempty"`
+	IncludeGroups   bool   `json:"include_groups,omitempty"`
 }
 
 // GetContactRequest identifies a contact by its CardDAV path or UID.
@@ -56,6 +83,8 @@ type CreateContactRequest struct {
 // Slice fields: nil leaves the existing property unchanged; non-nil empty slice clears it.
 type UpdateContactRequest struct {
 	ContactPath  string          `json:"contact_path"`
+	ETag         string          `json:"etag,omitempty"`
+	DryRun       bool            `json:"dry_run,omitempty"`
 	GivenName    *string         `json:"given_name,omitempty"`
 	FamilyName   *string         `json:"family_name,omitempty"`
 	MiddleName   *string         `json:"middle_name,omitempty"`
@@ -73,7 +102,30 @@ type UpdateContactRequest struct {
 	Note         *string         `json:"note,omitempty"`
 }
 
-// ListAddressBooks discovers and returns all CardDAV address books for the account.
+// DeleteContactRequest configures safe deletion (or dry-run preview) of a contact resource.
+type DeleteContactRequest struct {
+	ContactPath     string `json:"contact_path,omitempty"`
+	AddressBookPath string `json:"address_book_path,omitempty"`
+	UID             string `json:"uid,omitempty"`
+	ConfirmName     string `json:"confirm_name,omitempty"`
+	DryRun          bool   `json:"dry_run,omitempty"`
+	ETag            string `json:"etag,omitempty"`
+}
+
+// DeleteContactResult summarizes the outcome (or dry-run preview) of DeleteContact.
+type DeleteContactResult struct {
+	Deleted         bool   `json:"deleted"`
+	DryRun          bool   `json:"dry_run,omitempty"`
+	ContactPath     string `json:"contact_path"`
+	AddressBookPath string `json:"address_book_path,omitempty"`
+	UID             string `json:"uid,omitempty"`
+	FullName        string `json:"full_name,omitempty"`
+	ETag            string `json:"etag,omitempty"`
+	IsGroup         bool   `json:"is_group,omitempty"`
+}
+
+// ListAddressBooks discovers and returns all CardDAV address books for the account,
+// sorted deterministically by name then path.
 func (s *Service) ListAddressBooks(ctx context.Context) ([]AddressBook, error) {
 	return withSessionRetry404(ctx, s, func(rctx context.Context, sess *cardDAVSession) ([]AddressBook, error) {
 		rawBooks, err := sess.client.FindAddressBooks(rctx, sess.homeSetPath)
@@ -93,14 +145,34 @@ func (s *Service) ListAddressBooks(ctx context.Context) ([]AddressBook, error) {
 				ReadOnly:    b.ReadOnly,
 			})
 		}
+		sort.Slice(out, func(i, j int) bool {
+			if !strings.EqualFold(out[i].Name, out[j].Name) {
+				return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
+			}
+			return out[i].Path < out[j].Path
+		})
 		return out, nil
 	})
 }
 
-// SearchContacts searches the specified address book (or all address books when omitted)
-// using case-insensitive and phone-digit-normalized matching across FN, N, EMAIL, TEL,
-// ORG, NICKNAME, and NOTE. Results are sorted deterministically by FullName and capped by Limit.
-func (s *Service) SearchContacts(ctx context.Context, req SearchContactsRequest) ([]ContactSummary, error) {
+type bookTarget struct {
+	path string
+	name string
+}
+
+// SearchContacts searches the specified address book (or all address books in parallel when omitted)
+// using case-insensitive multi-token matching across FN, N, EMAIL, TEL, ORG, TITLE, NICKNAME,
+// NOTE, ADR, URL, CATEGORIES, and X-ABLABEL, plus phone-digit-normalized matching.
+// Apple Contacts group cards are excluded by default unless IncludeGroups is true.
+func (s *Service) SearchContacts(ctx context.Context, req SearchContactsRequest) (*SearchContactsResult, error) {
+	if req.Offset < 0 {
+		return nil, fmt.Errorf("%w: offset must be >= 0", ErrValidation)
+	}
+	explicitPath, err := validateDAVCollectionPath(req.AddressBookPath)
+	if err != nil {
+		return nil, err
+	}
+
 	limit := req.Limit
 	if limit <= 0 {
 		limit = defaultSearchLimit
@@ -109,131 +181,367 @@ func (s *Service) SearchContacts(ctx context.Context, req SearchContactsRequest)
 		limit = maxSearchLimit
 	}
 
-	return withSession(ctx, s, func(rctx context.Context, sess *cardDAVSession) ([]ContactSummary, error) {
-		bookPaths, err := targetAddressBookPaths(rctx, sess, req.AddressBookPath)
-		if err != nil {
-			return nil, err
+	var targets []bookTarget
+	explicitBook := explicitPath != ""
+	if explicitBook {
+		targets = []bookTarget{{path: explicitPath}}
+	} else {
+		books, listErr := s.ListAddressBooks(ctx)
+		if listErr != nil {
+			return nil, listErr
 		}
-
-		query := &carddav.AddressBookQuery{
-			DataRequest: carddav.AddressDataRequest{AllProp: true},
+		targets = make([]bookTarget, 0, len(books))
+		for _, b := range books {
+			targets = append(targets, bookTarget{path: b.Path, name: b.Name})
 		}
+	}
 
-		results := make([]ContactSummary, 0)
-		for _, bookPath := range bookPaths {
-			objs, err := sess.client.QueryAddressBook(rctx, bookPath, query)
-			if err != nil {
-				return nil, fmt.Errorf("contacts: query address book %q: %w", bookPath, err)
+	if len(targets) == 0 {
+		return &SearchContactsResult{Contacts: []ContactSummary{}}, nil
+	}
+
+	type bookOutcome struct {
+		summaries []ContactSummary
+		warnings  []AddressBookWarning
+		err       error
+	}
+
+	outcomes := make([]bookOutcome, len(targets))
+	workers := len(targets)
+	if workers > maxAddressBookConcurrency {
+		workers = maxAddressBookConcurrency
+	}
+
+	sem := make(chan struct{}, workers)
+	var wg sync.WaitGroup
+	for i, target := range targets {
+		wg.Add(1)
+		go func(idx int, bt bookTarget) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			objs, partialWarn, qErr := s.queryAddressBookForSearch(ctx, bt.path)
+			if qErr != nil {
+				outcomes[idx].err = qErr
+				return
 			}
+			if partialWarn != "" {
+				outcomes[idx].warnings = append(outcomes[idx].warnings, AddressBookWarning{
+					AddressBookPath: bt.path,
+					AddressBookName: bt.name,
+					Error:           partialWarn,
+				})
+			}
+
+			local := make([]ContactSummary, 0, len(objs))
 			for _, obj := range objs {
+				if obj.Card == nil {
+					continue
+				}
+				if !req.IncludeGroups && isGroupCard(obj.Card) {
+					continue
+				}
 				if !matchesContactQuery(obj.Card, req.Query) {
 					continue
 				}
-				results = append(results, cardToSummary(obj.Path, obj.ETag, bookPath, obj.Card))
+				local = append(local, cardToSummary(obj.Path, obj.ETag, bt.path, obj.Card))
 			}
-		}
+			outcomes[idx].summaries = local
+		}(i, target)
+	}
+	wg.Wait()
 
-		sort.Slice(results, func(i, j int) bool {
-			li := strings.ToLower(results[i].FullName)
-			lj := strings.ToLower(results[j].FullName)
-			if li != lj {
-				return li < lj
-			}
-			if results[i].FullName != results[j].FullName {
-				return results[i].FullName < results[j].FullName
-			}
-			if results[i].UID != results[j].UID {
-				return results[i].UID < results[j].UID
-			}
-			return results[i].ContactPath < results[j].ContactPath
-		})
+	var results []ContactSummary
+	var warnings []AddressBookWarning
+	var firstErr error
+	succeeded := 0
 
-		if len(results) > limit {
-			results = results[:limit]
+	for i, o := range outcomes {
+		if o.err != nil {
+			if firstErr == nil {
+				firstErr = o.err
+			}
+			warnings = append(warnings, AddressBookWarning{
+				AddressBookPath: targets[i].path,
+				AddressBookName: targets[i].name,
+				Error:           o.err.Error(),
+			})
+			continue
 		}
-		return results, nil
+		succeeded++
+		results = append(results, o.summaries...)
+		warnings = append(warnings, o.warnings...)
+	}
+
+	if explicitBook && firstErr != nil {
+		return nil, firstErr
+	}
+	if succeeded == 0 && firstErr != nil {
+		return nil, firstErr
+	}
+
+	sort.Slice(results, func(i, j int) bool {
+		li := strings.ToLower(results[i].FullName)
+		lj := strings.ToLower(results[j].FullName)
+		if li != lj {
+			return li < lj
+		}
+		if results[i].FullName != results[j].FullName {
+			return results[i].FullName < results[j].FullName
+		}
+		if results[i].UID != results[j].UID {
+			return results[i].UID < results[j].UID
+		}
+		return results[i].ContactPath < results[j].ContactPath
 	})
+
+	totalMatched := len(results)
+	start := req.Offset
+	if start > totalMatched {
+		start = totalMatched
+	}
+	end := start + limit
+	if end > totalMatched {
+		end = totalMatched
+	}
+
+	page := make([]ContactSummary, end-start)
+	copy(page, results[start:end])
+
+	hasMore := end < totalMatched
+	nextOffset := 0
+	if hasMore {
+		nextOffset = end
+	}
+
+	return &SearchContactsResult{
+		Contacts:     page,
+		Count:        len(page),
+		TotalMatched: totalMatched,
+		HasMore:      hasMore,
+		NextOffset:   nextOffset,
+		Warnings:     warnings,
+	}, nil
+}
+
+// queryAddressBookForSearch requests search-relevant vCard properties (omitting PHOTO blobs)
+// and automatically falls back to AllProp if the CardDAV server rejects scoped props.
+// If go-webdav returns partial results alongside a vCard decode error for one malformed card,
+// the valid contacts are preserved and a privacy-safe warning is returned.
+func (s *Service) queryAddressBookForSearch(ctx context.Context, bookPath string) ([]carddav.AddressObject, string, error) {
+	type queryOutcome struct {
+		objs    []carddav.AddressObject
+		warning string
+	}
+
+	out, err := withSession(ctx, s, func(rctx context.Context, sess *cardDAVSession) (queryOutcome, error) {
+		scopedQuery := &carddav.AddressBookQuery{
+			DataRequest: carddav.AddressDataRequest{Props: searchAddressDataProps},
+		}
+		objs, qErr := sess.client.QueryAddressBook(rctx, bookPath, scopedQuery)
+		if qErr != nil && len(objs) == 0 && rctx.Err() == nil && shouldFallbackToAllProp(qErr) {
+			s.logDAVError(rctx, "carddav_scoped_props_fallback", sess.podHost, qErr)
+			allQuery := &carddav.AddressBookQuery{
+				DataRequest: carddav.AddressDataRequest{AllProp: true},
+			}
+			objs, qErr = sess.client.QueryAddressBook(rctx, bookPath, allQuery)
+		}
+		if qErr != nil {
+			if len(objs) > 0 {
+				s.logWarn(rctx, "carddav partial vcard decode warning",
+					slog.String("event", "carddav_partial_decode_warning"),
+					slog.String("error_kind", "decode_partial"),
+					slog.String("pod_host", sess.podHost),
+					slog.Int("valid_count", len(objs)),
+				)
+				return queryOutcome{
+					objs:    objs,
+					warning: "one or more malformed vCard entries were skipped during decode",
+				}, nil
+			}
+			return queryOutcome{}, fmt.Errorf("contacts: query address book %q: %w", bookPath, qErr)
+		}
+		return queryOutcome{objs: objs}, nil
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	return out.objs, out.warning, nil
+}
+
+func shouldFallbackToAllProp(err error) bool {
+	code, ok := extractHTTPStatusCode(err)
+	if !ok {
+		return false
+	}
+	return (code >= 400 && code < 500 && code != http.StatusUnauthorized && code != http.StatusForbidden && code != http.StatusNotFound) ||
+		code == http.StatusNotImplemented
 }
 
 // GetContact retrieves full contact details by direct ContactPath or by UID lookup.
 func (s *Service) GetContact(ctx context.Context, req GetContactRequest) (*ContactDetail, error) {
-	contactPath := strings.TrimSpace(req.ContactPath)
+	rawPath := strings.TrimSpace(req.ContactPath)
 	uid := strings.TrimSpace(req.UID)
-	if contactPath == "" && uid == "" {
-		return nil, fmt.Errorf("contacts: either contact_path or uid is required")
+	if rawPath == "" && uid == "" {
+		return nil, fmt.Errorf("%w: either contact_path or uid is required", ErrValidation)
+	}
+	bookPath, err := validateDAVCollectionPath(req.AddressBookPath)
+	if err != nil {
+		return nil, err
 	}
 
-	return withSession(ctx, s, func(rctx context.Context, sess *cardDAVSession) (*ContactDetail, error) {
-		if contactPath != "" {
-			obj, err := s.getAddressObjectWithRetry(rctx, sess, contactPath)
-			if err != nil {
-				return nil, fmt.Errorf("contacts: get contact %q: %w", contactPath, err)
+	if rawPath != "" {
+		contactPath, pathErr := validateDAVResourcePath(rawPath)
+		if pathErr != nil {
+			return nil, pathErr
+		}
+		return withSession(ctx, s, func(rctx context.Context, sess *cardDAVSession) (*ContactDetail, error) {
+			obj, getErr := s.getAddressObjectWithRetry(rctx, sess, contactPath)
+			if getErr != nil {
+				if isNotFound(getErr) {
+					return nil, fmt.Errorf("%w: %v", ErrNotFound, getErr)
+				}
+				return nil, fmt.Errorf("contacts: get contact %q: %w", contactPath, getErr)
 			}
 			p := obj.Path
 			if p == "" {
 				p = contactPath
 			}
-			return cardToDetail(p, obj.ETag, "", obj.Card), nil
-		}
+			return cardToDetail(p, obj.ETag, bookPath, obj.Card), nil
+		})
+	}
 
-		bookPaths, err := targetAddressBookPaths(rctx, sess, req.AddressBookPath)
-		if err != nil {
-			return nil, err
-		}
-		query := &carddav.AddressBookQuery{
-			DataRequest: carddav.AddressDataRequest{AllProp: true},
-		}
-		for _, bookPath := range bookPaths {
-			objs, err := sess.client.QueryAddressBook(rctx, bookPath, query)
-			if err != nil {
-				return nil, fmt.Errorf("contacts: query address book %q for UID %q: %w", bookPath, uid, err)
-			}
-			for _, obj := range objs {
-				if strings.EqualFold(strings.TrimSpace(obj.Card.Value(vcard.FieldUID)), uid) {
-					return cardToDetail(obj.Path, obj.ETag, bookPath, obj.Card), nil
-				}
-			}
-		}
-		return nil, fmt.Errorf("contacts: contact with UID %q not found", uid)
-	})
+	obj, resolvedBook, err := s.findContactByUID(ctx, bookPath, uid)
+	if err != nil {
+		return nil, err
+	}
+	return cardToDetail(obj.Path, obj.ETag, resolvedBook, obj.Card), nil
 }
 
-// CreateContact creates a new vCard 3.0 contact in the specified (or default/first) address book.
+func (s *Service) findContactByUID(ctx context.Context, explicitBookPath, uid string) (*carddav.AddressObject, string, error) {
+	var bookPaths []string
+	if explicitBookPath != "" {
+		bookPaths = []string{explicitBookPath}
+	} else {
+		books, err := s.ListAddressBooks(ctx)
+		if err != nil {
+			return nil, "", err
+		}
+		bookPaths = make([]string, 0, len(books))
+		for _, b := range books {
+			bookPaths = append(bookPaths, b.Path)
+		}
+	}
+
+	// Tier 1: Server-side CardDAV PropFilter on UID (fast 1-card response when supported).
+	uidQuery := &carddav.AddressBookQuery{
+		DataRequest: carddav.AddressDataRequest{AllProp: true},
+		PropFilters: []carddav.PropFilter{
+			{
+				Name:        vcard.FieldUID,
+				TextMatches: []carddav.TextMatch{{Text: uid}},
+			},
+		},
+	}
+
+	for _, bp := range bookPaths {
+		found, err := withSession(ctx, s, func(rctx context.Context, sess *cardDAVSession) (*carddav.AddressObject, error) {
+			objs, qErr := sess.client.QueryAddressBook(rctx, bp, uidQuery)
+			if qErr != nil && len(objs) == 0 {
+				// Some CardDAV servers reject or fail on PropFilter; fall through to Tier 2 scan.
+				if code, ok := extractHTTPStatusCode(qErr); ok && (code == http.StatusUnauthorized || code == http.StatusForbidden) {
+					return nil, fmt.Errorf("contacts: query address book %q: %w", bp, qErr)
+				}
+				return nil, nil
+			}
+			for i := range objs {
+				if objs[i].Card != nil && strings.EqualFold(strings.TrimSpace(objs[i].Card.Value(vcard.FieldUID)), uid) {
+					match := objs[i]
+					return &match, nil
+				}
+			}
+			return nil, nil
+		})
+		if err != nil {
+			return nil, "", err
+		}
+		if found != nil {
+			return found, bp, nil
+		}
+	}
+
+	// Tier 2: Case-insensitive fallback scan (handles servers with case-sensitive PropFilter
+	// or missing PropFilter support), followed by full GET to ensure PHOTO & ETag are intact.
+	for _, bp := range bookPaths {
+		objs, _, qErr := s.queryAddressBookForSearch(ctx, bp)
+		if qErr != nil {
+			if explicitBookPath != "" {
+				return nil, "", qErr
+			}
+			continue
+		}
+		for i := range objs {
+			if objs[i].Card == nil {
+				continue
+			}
+			if strings.EqualFold(strings.TrimSpace(objs[i].Card.Value(vcard.FieldUID)), uid) {
+				matchedPath := objs[i].Path
+				if matchedPath != "" {
+					fullObj, getErr := withSession(ctx, s, func(rctx context.Context, sess *cardDAVSession) (*carddav.AddressObject, error) {
+						return s.getAddressObjectWithRetry(rctx, sess, matchedPath)
+					})
+					if getErr == nil && fullObj != nil {
+						if fullObj.Path == "" {
+							fullObj.Path = matchedPath
+						}
+						return fullObj, bp, nil
+					}
+				}
+				match := objs[i]
+				return &match, bp, nil
+			}
+		}
+	}
+
+	return nil, "", fmt.Errorf("%w: no contact matched the requested UID", ErrNotFound)
+}
+
+// CreateContact creates a new vCard 3.0 contact in the specified (or default writable) address book,
+// using If-None-Match: * so an existing resource is never silently overwritten.
 func (s *Service) CreateContact(ctx context.Context, req CreateContactRequest) (*ContactDetail, error) {
 	if s.cfg.ReadOnly {
 		return nil, ErrReadOnly
 	}
+
 	uid := uuid.NewString()
 	card, err := buildNewVCard(uid, req, time.Now().UTC())
 	if err != nil {
 		return nil, err
 	}
 
-	return withSession(ctx, s, func(rctx context.Context, sess *cardDAVSession) (*ContactDetail, error) {
-		bookPath := strings.TrimSpace(req.AddressBookPath)
-		if bookPath == "" {
-			books, err := sess.client.FindAddressBooks(rctx, sess.homeSetPath)
-			if err != nil {
-				return nil, fmt.Errorf("contacts: find default address book: %w", err)
-			}
-			if len(books) == 0 {
-				return nil, fmt.Errorf("contacts: no address books found")
-			}
-			for _, b := range books {
-				if !b.ReadOnly {
-					bookPath = b.Path
-					break
-				}
-			}
-			if bookPath == "" {
-				bookPath = books[0].Path
-			}
+	bookPath, err := validateDAVCollectionPath(req.AddressBookPath)
+	if err != nil {
+		return nil, err
+	}
+	if bookPath == "" {
+		resolved, resolveErr := s.resolveDefaultAddressBook(ctx)
+		if resolveErr != nil {
+			return nil, resolveErr
 		}
+		bookPath = resolved
+	}
 
+	return withSession(ctx, s, func(rctx context.Context, sess *cardDAVSession) (*ContactDetail, error) {
 		contactPath := joinDAVPath(bookPath, uid+".vcf")
-		saved, err := sess.client.PutAddressObject(rctx, contactPath, card, nil)
-		if err != nil {
-			return nil, fmt.Errorf("contacts: put contact %q: %w", contactPath, err)
+		saved, putErr := sess.client.PutAddressObject(rctx, contactPath, card, &carddav.PutAddressObjectOptions{
+			IfNoneMatch: webdav.ConditionalMatch("*"),
+		})
+		if putErr != nil {
+			if isPreconditionFailed(putErr) {
+				return nil, fmt.Errorf("%w: %v", ErrConflict, putErr)
+			}
+			return nil, fmt.Errorf("contacts: put contact %q: %w", contactPath, putErr)
 		}
 
 		var etag string
@@ -243,24 +551,53 @@ func (s *Service) CreateContact(ctx context.Context, req CreateContactRequest) (
 				contactPath = saved.Path
 			}
 		}
+		if etag == "" {
+			if refreshed, refErr := s.getAddressObjectWithRetry(rctx, sess, contactPath); refErr == nil && refreshed != nil {
+				etag = refreshed.ETag
+			}
+		}
 		return cardToDetail(contactPath, etag, bookPath, card), nil
 	})
 }
 
-// UpdateContact performs a non-destructive fetch-patch-put update on an existing contact.
+func (s *Service) resolveDefaultAddressBook(ctx context.Context) (string, error) {
+	books, err := s.ListAddressBooks(ctx)
+	if err != nil {
+		return "", fmt.Errorf("contacts: find default address book: %w", err)
+	}
+	if len(books) == 0 {
+		return "", fmt.Errorf("%w: no address books found", ErrValidation)
+	}
+	for _, b := range books {
+		if !b.ReadOnly {
+			return b.Path, nil
+		}
+	}
+	return "", fmt.Errorf("%w: no writable address books found", ErrValidation)
+}
+
+// UpdateContact performs a non-destructive fetch-patch-put update on an existing contact
+// with ETag optimistic-concurrency locking (If-Match) and optional dry_run preview
+// (allowed even in read-only mode).
 func (s *Service) UpdateContact(ctx context.Context, req UpdateContactRequest) (*ContactDetail, error) {
-	if s.cfg.ReadOnly {
+	if !req.DryRun && s.cfg.ReadOnly {
 		return nil, ErrReadOnly
 	}
-	contactPath := strings.TrimSpace(req.ContactPath)
-	if contactPath == "" {
-		return nil, fmt.Errorf("contacts: contact_path is required")
+	if err := validateUpdateRequest(req); err != nil {
+		return nil, err
 	}
+	contactPath, _ := validateDAVResourcePath(req.ContactPath)
 
 	return withSession(ctx, s, func(rctx context.Context, sess *cardDAVSession) (*ContactDetail, error) {
-		existing, err := s.getAddressObjectWithRetry(rctx, sess, contactPath)
-		if err != nil {
-			return nil, fmt.Errorf("contacts: fetch contact %q for update: %w", contactPath, err)
+		existing, getErr := s.getAddressObjectWithRetry(rctx, sess, contactPath)
+		if getErr != nil {
+			if isNotFound(getErr) {
+				return nil, fmt.Errorf("%w: %v", ErrNotFound, getErr)
+			}
+			return nil, fmt.Errorf("contacts: fetch contact %q for update: %w", contactPath, getErr)
+		}
+		if req.ETag != "" && existing.ETag != "" && !etagsEqual(req.ETag, existing.ETag) {
+			return nil, fmt.Errorf("%w: caller ETag does not match current server version", ErrConflict)
 		}
 		if existing.Card == nil {
 			existing.Card = make(vcard.Card)
@@ -270,51 +607,140 @@ func (s *Service) UpdateContact(ctx context.Context, req UpdateContactRequest) (
 			return nil, err
 		}
 
-		saved, err := sess.client.PutAddressObject(rctx, contactPath, existing.Card, nil)
-		if err != nil {
-			return nil, fmt.Errorf("contacts: save updated contact %q: %w", contactPath, err)
+		if req.DryRun {
+			preview := cardToDetail(contactPath, existing.ETag, "", existing.Card)
+			preview.DryRun = true
+			return preview, nil
 		}
 
-		etag := existing.ETag
+		var putOpts *carddav.PutAddressObjectOptions
+		if match := conditionalMatchETag(existing.ETag); match.IsSet() {
+			putOpts = &carddav.PutAddressObjectOptions{IfMatch: match}
+		}
+		saved, putErr := sess.client.PutAddressObject(rctx, contactPath, existing.Card, putOpts)
+		if putErr != nil {
+			if isPreconditionFailed(putErr) {
+				return nil, fmt.Errorf("%w: %v", ErrConflict, putErr)
+			}
+			return nil, fmt.Errorf("contacts: save updated contact %q: %w", contactPath, putErr)
+		}
+
+		// Never fall back to pre-update existing.ETag (which is now stale).
+		var etag string
 		if saved != nil && saved.ETag != "" {
 			etag = saved.ETag
+		} else if refreshed, refErr := s.getAddressObjectWithRetry(rctx, sess, contactPath); refErr == nil && refreshed != nil {
+			etag = refreshed.ETag
 		}
 		return cardToDetail(contactPath, etag, "", existing.Card), nil
 	})
 }
 
-// DeleteContact removes a contact resource at contactPath.
-func (s *Service) DeleteContact(ctx context.Context, contactPath string) error {
-	if s.cfg.ReadOnly {
-		return ErrReadOnly
-	}
-	contactPath = strings.TrimSpace(contactPath)
-	if contactPath == "" {
-		return fmt.Errorf("contacts: contact_path is required")
+// DeleteContact removes a contact resource (or previews deletion when DryRun=true).
+// Protects user data via:
+//   - Relative resource path validation (rejects collection paths ending in "/"),
+//   - dry_run preview (allowed in read-only mode),
+//   - Apple Contacts group card protection (ErrGroupProtected),
+//   - Explicit confirm_name verification matching the target contact's full_name (ErrConfirmationRequired),
+//   - ETag / If-Match optimistic concurrency locking (ErrConflict).
+func (s *Service) DeleteContact(ctx context.Context, req DeleteContactRequest) (*DeleteContactResult, error) {
+	if !req.DryRun && s.cfg.ReadOnly {
+		return nil, ErrReadOnly
 	}
 
-	_, err := withSession(ctx, s, func(rctx context.Context, sess *cardDAVSession) (struct{}, error) {
-		if err := sess.client.RemoveAll(rctx, contactPath, nil); err != nil {
-			return struct{}{}, fmt.Errorf("contacts: delete contact %q: %w", contactPath, err)
-		}
-		return struct{}{}, nil
-	})
-	return err
-}
-
-func targetAddressBookPaths(ctx context.Context, sess *cardDAVSession, explicitPath string) ([]string, error) {
-	if p := strings.TrimSpace(explicitPath); p != "" {
-		return []string{p}, nil
+	rawPath := strings.TrimSpace(req.ContactPath)
+	uid := strings.TrimSpace(req.UID)
+	if rawPath == "" && uid == "" {
+		return nil, fmt.Errorf("%w: either contact_path or uid is required", ErrValidation)
 	}
-	books, err := sess.client.FindAddressBooks(ctx, sess.homeSetPath)
+
+	bookPath, err := validateDAVCollectionPath(req.AddressBookPath)
 	if err != nil {
-		return nil, fmt.Errorf("contacts: find address books: %w", err)
+		return nil, err
 	}
-	paths := make([]string, 0, len(books))
-	for _, b := range books {
-		paths = append(paths, b.Path)
+
+	var contactPath string
+	if rawPath != "" {
+		validated, pathErr := validateDAVResourcePath(rawPath)
+		if pathErr != nil {
+			return nil, pathErr
+		}
+		contactPath = validated
+	} else {
+		found, foundBook, findErr := s.findContactByUID(ctx, bookPath, uid)
+		if findErr != nil {
+			return nil, findErr
+		}
+		validated, pathErr := validateDAVResourcePath(found.Path)
+		if pathErr != nil {
+			return nil, pathErr
+		}
+		contactPath = validated
+		if bookPath == "" {
+			bookPath = foundBook
+		}
 	}
-	return paths, nil
+
+	return withSession(ctx, s, func(rctx context.Context, sess *cardDAVSession) (*DeleteContactResult, error) {
+		existing, getErr := s.getAddressObjectWithRetry(rctx, sess, contactPath)
+		if getErr != nil {
+			if isNotFound(getErr) {
+				return nil, fmt.Errorf("%w: %v", ErrNotFound, getErr)
+			}
+			return nil, fmt.Errorf("contacts: fetch contact %q for delete: %w", contactPath, getErr)
+		}
+		if req.ETag != "" && existing.ETag != "" && !etagsEqual(req.ETag, existing.ETag) {
+			return nil, fmt.Errorf("%w: caller ETag does not match current server version", ErrConflict)
+		}
+
+		detail := cardToDetail(contactPath, existing.ETag, bookPath, existing.Card)
+
+		if req.DryRun {
+			return &DeleteContactResult{
+				Deleted:         false,
+				DryRun:          true,
+				ContactPath:     contactPath,
+				AddressBookPath: detail.AddressBookPath,
+				UID:             detail.UID,
+				FullName:        detail.FullName,
+				ETag:            existing.ETag,
+				IsGroup:         detail.IsGroup,
+			}, nil
+		}
+
+		if detail.IsGroup {
+			return nil, fmt.Errorf("%w: use Apple Contacts to manage contact lists/groups", ErrGroupProtected)
+		}
+
+		confirm := strings.TrimSpace(req.ConfirmName)
+		if confirm == "" || !strings.EqualFold(confirm, strings.TrimSpace(detail.FullName)) {
+			return nil, fmt.Errorf("%w: run with dry_run=true first, confirm with the user, and pass confirm_name matching the contact's full_name", ErrConfirmationRequired)
+		}
+
+		var rmOpts *webdav.RemoveAllOptions
+		if match := conditionalMatchETag(existing.ETag); match.IsSet() {
+			rmOpts = &webdav.RemoveAllOptions{IfMatch: match}
+		}
+		if rmErr := sess.client.RemoveAll(rctx, contactPath, rmOpts); rmErr != nil {
+			if isPreconditionFailed(rmErr) {
+				return nil, fmt.Errorf("%w: %v", ErrConflict, rmErr)
+			}
+			if isNotFound(rmErr) {
+				return nil, fmt.Errorf("%w: %v", ErrNotFound, rmErr)
+			}
+			return nil, fmt.Errorf("contacts: delete contact %q: %w", contactPath, rmErr)
+		}
+
+		return &DeleteContactResult{
+			Deleted:         true,
+			ContactPath:     contactPath,
+			AddressBookPath: detail.AddressBookPath,
+			UID:             detail.UID,
+			FullName:        detail.FullName,
+			ETag:            existing.ETag,
+			IsGroup:         detail.IsGroup,
+		}, nil
+	})
 }
 
 func joinDAVPath(base, elem string) string {

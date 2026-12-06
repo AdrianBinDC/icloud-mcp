@@ -38,14 +38,20 @@ type storedCard struct {
 type mockPodServer struct {
 	server *httptest.Server
 
-	mu            sync.Mutex
-	cards         map[string]storedCard
-	books         []AddressBook
-	nextStatusErr int
-	nextErrBody   string
-	writeCount    atomic.Int32
-	requestCount  atomic.Int32
-	etagSeq       int
+	mu                 sync.Mutex
+	cards              map[string]storedCard
+	books              []AddressBook
+	nextStatusErr      int
+	nextErrBody        string
+	noETagOnPut        bool
+	rejectScopedProps  bool
+	bookErrors         map[string]int
+	lastPutIfMatch     string
+	lastPutIfNoneMatch string
+	lastDelIfMatch     string
+	writeCount         atomic.Int32
+	requestCount       atomic.Int32
+	etagSeq            int
 }
 
 func newMockPodServer(t *testing.T, books []AddressBook) *mockPodServer {
@@ -56,8 +62,9 @@ func newMockPodServer(t *testing.T, books []AddressBook) *mockPodServer {
 		}
 	}
 	m := &mockPodServer{
-		cards: make(map[string]storedCard),
-		books: books,
+		cards:      make(map[string]storedCard),
+		books:      books,
+		bookErrors: make(map[string]int),
 	}
 	m.server = httptest.NewServer(http.HandlerFunc(m.serveHTTP))
 	t.Cleanup(m.server.Close)
@@ -137,6 +144,19 @@ func (m *mockPodServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 
 	case "REPORT":
+		reqBody, _ := io.ReadAll(r.Body)
+		m.mu.Lock()
+		bookErr := m.bookErrors[r.URL.Path]
+		rejectScoped := m.rejectScopedProps
+		m.mu.Unlock()
+		if bookErr != 0 {
+			w.WriteHeader(bookErr)
+			return
+		}
+		if rejectScoped && !strings.Contains(string(reqBody), "allprop") && strings.Contains(string(reqBody), "<prop") {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		m.handleReportAddressBook(w, r.URL.Path)
 
 	case http.MethodGet:
@@ -160,7 +180,31 @@ func (m *mockPodServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
+		ifMatch := strings.TrimSpace(r.Header.Get("If-Match"))
+		ifNoneMatch := strings.TrimSpace(r.Header.Get("If-None-Match"))
+
 		m.mu.Lock()
+		m.lastPutIfMatch = ifMatch
+		m.lastPutIfNoneMatch = ifNoneMatch
+		existing, existed := m.cards[r.URL.Path]
+		if ifNoneMatch == "*" && existed {
+			m.mu.Unlock()
+			w.WriteHeader(http.StatusPreconditionFailed)
+			return
+		}
+		if ifMatch != "" && ifMatch != "*" {
+			// Enforce strict RFC 7232 quoted ETag check just like iCloud CardDAV.
+			if !strings.HasPrefix(ifMatch, `"`) || !strings.HasSuffix(ifMatch, `"`) {
+				m.mu.Unlock()
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
+			if existed && existing.etag != "" && ifMatch != existing.etag {
+				m.mu.Unlock()
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
+		}
 		m.etagSeq++
 		etag := fmt.Sprintf(`"etag-%d"`, m.etagSeq)
 		m.cards[r.URL.Path] = storedCard{
@@ -168,20 +212,37 @@ func (m *mockPodServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			etag:    etag,
 			modTime: time.Now().UTC(),
 		}
+		omitETag := m.noETagOnPut
 		m.mu.Unlock()
-		w.Header().Set("ETag", etag)
-		w.WriteHeader(http.StatusCreated)
+		if !omitETag {
+			w.Header().Set("ETag", etag)
+		}
+		if existed {
+			w.WriteHeader(http.StatusNoContent)
+		} else {
+			w.WriteHeader(http.StatusCreated)
+		}
 
 	case http.MethodDelete:
 		m.writeCount.Add(1)
+		ifMatch := strings.TrimSpace(r.Header.Get("If-Match"))
 		m.mu.Lock()
-		_, exists := m.cards[r.URL.Path]
-		delete(m.cards, r.URL.Path)
-		m.mu.Unlock()
+		m.lastDelIfMatch = ifMatch
+		existing, exists := m.cards[r.URL.Path]
 		if !exists {
+			m.mu.Unlock()
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
+		if ifMatch != "" && ifMatch != "*" {
+			if !strings.HasPrefix(ifMatch, `"`) || !strings.HasSuffix(ifMatch, `"`) || (existing.etag != "" && ifMatch != existing.etag) {
+				m.mu.Unlock()
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
+		}
+		delete(m.cards, r.URL.Path)
+		m.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
 
 	default:
@@ -569,7 +630,7 @@ func TestSearchContactsCaseInsensitiveAndPhoneNormalized(t *testing.T) {
 	if err != nil {
 		t.Fatalf("phone digits search failed: %v", err)
 	}
-	if len(res) != 1 || res[0].UID != "u1" {
+	if len(res.Contacts) != 1 || res.Contacts[0].UID != "u1" {
 		t.Fatalf("expected u1 for phone query '5551234567', got %+v", res)
 	}
 
@@ -578,7 +639,7 @@ func TestSearchContactsCaseInsensitiveAndPhoneNormalized(t *testing.T) {
 	if err != nil {
 		t.Fatalf("formatted phone search failed: %v", err)
 	}
-	if len(res) != 1 || res[0].UID != "u2" {
+	if len(res.Contacts) != 1 || res.Contacts[0].UID != "u2" {
 		t.Fatalf("expected u2 for phone query '800-555-0199', got %+v", res)
 	}
 
@@ -597,7 +658,7 @@ func TestSearchContactsCaseInsensitiveAndPhoneNormalized(t *testing.T) {
 		if err != nil {
 			t.Fatalf("search %q failed: %v", tc.query, err)
 		}
-		if len(res) != 1 || res[0].UID != tc.wantUID {
+		if len(res.Contacts) != 1 || res.Contacts[0].UID != tc.wantUID {
 			t.Errorf("search %q: expected UID %q, got %+v", tc.query, tc.wantUID, res)
 		}
 	}
@@ -607,17 +668,26 @@ func TestSearchContactsCaseInsensitiveAndPhoneNormalized(t *testing.T) {
 	if err != nil {
 		t.Fatalf("alphanumeric search failed: %v", err)
 	}
-	if len(res) != 0 {
+	if len(res.Contacts) != 0 {
 		t.Fatalf("expected 0 matches for 'nobody5', got %+v", res)
 	}
 
-	// 5. Empty query returns all sorted deterministically by FullName, respecting Limit.
+	// 5. Empty query returns all sorted deterministically by FullName, respecting Limit & Offset.
 	res, err = svc.SearchContacts(ctx, SearchContactsRequest{Limit: 2})
 	if err != nil {
 		t.Fatalf("empty search failed: %v", err)
 	}
-	if len(res) != 2 || res[0].FullName != "Alice Alpha" || res[1].FullName != "Morgan Middle" {
-		t.Fatalf("expected deterministic alphabetical top 2 [Alice Alpha, Morgan Middle], got %+v", res)
+	if len(res.Contacts) != 2 || res.TotalMatched != 3 || !res.HasMore || res.NextOffset != 2 ||
+		res.Contacts[0].FullName != "Alice Alpha" || res.Contacts[1].FullName != "Morgan Middle" {
+		t.Fatalf("expected deterministic alphabetical top 2 [Alice Alpha, Morgan Middle] with pagination, got %+v", res)
+	}
+
+	page2, err := svc.SearchContacts(ctx, SearchContactsRequest{Limit: 2, Offset: res.NextOffset})
+	if err != nil {
+		t.Fatalf("page 2 search failed: %v", err)
+	}
+	if len(page2.Contacts) != 1 || page2.TotalMatched != 3 || page2.HasMore || page2.Contacts[0].FullName != "Zoe Zebra" {
+		t.Fatalf("expected page 2 [Zoe Zebra], got %+v", page2)
 	}
 }
 
@@ -766,12 +836,15 @@ func TestDeleteContactRoundTrip(t *testing.T) {
 		t.Fatalf("GetContact before delete failed: %v", err)
 	}
 
-	if err := svc.DeleteContact(ctx, created.ContactPath); err != nil {
+	if _, err := svc.DeleteContact(ctx, DeleteContactRequest{
+		ContactPath: created.ContactPath,
+		ConfirmName: "Temp Contact",
+	}); err != nil {
 		t.Fatalf("DeleteContact failed: %v", err)
 	}
 
-	if _, err := svc.GetContact(ctx, GetContactRequest{ContactPath: created.ContactPath}); err == nil {
-		t.Fatal("expected GetContact after delete to fail with 404")
+	if _, err := svc.GetContact(ctx, GetContactRequest{ContactPath: created.ContactPath}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after delete, got %v", err)
 	}
 }
 
@@ -802,8 +875,24 @@ func TestReadOnlyBlocksWrites(t *testing.T) {
 	if _, err := svc.UpdateContact(ctx, UpdateContactRequest{ContactPath: contactPath, Note: strPtr("Blocked")}); !errors.Is(err, ErrReadOnly) {
 		t.Fatalf("expected ErrReadOnly on UpdateContact, got %v", err)
 	}
-	if err := svc.DeleteContact(ctx, contactPath); !errors.Is(err, ErrReadOnly) {
+	if _, err := svc.DeleteContact(ctx, DeleteContactRequest{ContactPath: contactPath, ConfirmName: "Only Read"}); !errors.Is(err, ErrReadOnly) {
 		t.Fatalf("expected ErrReadOnly on DeleteContact, got %v", err)
+	}
+	// DryRun previews MUST succeed in read-only mode without issuing any writes.
+	dryUpdate, err := svc.UpdateContact(ctx, UpdateContactRequest{
+		ContactPath: contactPath,
+		Note:        strPtr("Preview"),
+		DryRun:      true,
+	})
+	if err != nil || !dryUpdate.DryRun || dryUpdate.Note != "Preview" {
+		t.Fatalf("UpdateContact(dry_run=true) should succeed in read-only mode, got (%+v, %v)", dryUpdate, err)
+	}
+	dryDel, err := svc.DeleteContact(ctx, DeleteContactRequest{
+		ContactPath: contactPath,
+		DryRun:      true,
+	})
+	if err != nil || !dryDel.DryRun || dryDel.Deleted || dryDel.FullName != "Only Read" {
+		t.Fatalf("DeleteContact(dry_run=true) should succeed in read-only mode, got (%+v, %v)", dryDel, err)
 	}
 	if pod.writeCount.Load() != 0 {
 		t.Fatalf("expected 0 write HTTP calls in read-only mode, got %d", pod.writeCount.Load())
@@ -1184,5 +1273,211 @@ func TestValidationAndExpandedMultiTokenSearch(t *testing.T) {
 	}
 	if matchesContactQuery(card, "Ada Nonexistent") {
 		t.Error("expected matchesContactQuery('Ada Nonexistent') = false")
+	}
+}
+
+func TestETagConcurrencyIfMatchAndNoStaleETagFallback(t *testing.T) {
+	pod := newMockPodServer(t, nil)
+	disc := newMockDiscoveryServer(t, pod.server.URL)
+	svc := NewService(testConfig(disc.server.URL, false))
+	ctx := context.Background()
+
+	// 1. CreateContact sends If-None-Match: *.
+	created, err := svc.CreateContact(ctx, CreateContactRequest{GivenName: "Grace", FamilyName: "Hopper"})
+	if err != nil {
+		t.Fatalf("CreateContact: %v", err)
+	}
+	pod.mu.Lock()
+	ifNoneMatch := pod.lastPutIfNoneMatch
+	pod.mu.Unlock()
+	if ifNoneMatch != "*" {
+		t.Fatalf("CreateContact If-None-Match = %q, want *", ifNoneMatch)
+	}
+	if created.ETag == "" {
+		t.Fatal("expected non-empty ETag after CreateContact")
+	}
+
+	// 2. UpdateContact with matching ETag sends quoted If-Match and returns new ETag.
+	updated, err := svc.UpdateContact(ctx, UpdateContactRequest{
+		ContactPath: created.ContactPath,
+		ETag:        created.ETag,
+		Title:       strPtr("Rear Admiral"),
+	})
+	if err != nil {
+		t.Fatalf("UpdateContact: %v", err)
+	}
+	pod.mu.Lock()
+	putIfMatch := pod.lastPutIfMatch
+	pod.mu.Unlock()
+	if !strings.HasPrefix(putIfMatch, `"`) || !strings.HasSuffix(putIfMatch, `"`) {
+		t.Fatalf("UpdateContact must send quoted If-Match, got %q", putIfMatch)
+	}
+	if etagsEqual(updated.ETag, created.ETag) || updated.ETag == "" {
+		t.Fatalf("expected refreshed ETag != %q, got %q", created.ETag, updated.ETag)
+	}
+
+	// 3. Stale ETag on UpdateContact fails with ErrConflict.
+	if _, err := svc.UpdateContact(ctx, UpdateContactRequest{
+		ContactPath: created.ContactPath,
+		ETag:        created.ETag, // now stale
+		Note:        strPtr("Should conflict"),
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict on stale ETag update, got %v", err)
+	}
+
+	// 4. When server omits ETag on PUT 204, UpdateContact refreshes true ETag instead of returning stale ETag.
+	pod.mu.Lock()
+	pod.noETagOnPut = true
+	pod.mu.Unlock()
+	prevETag := updated.ETag
+	updated2, err := svc.UpdateContact(ctx, UpdateContactRequest{
+		ContactPath: created.ContactPath,
+		ETag:        prevETag,
+		Note:        strPtr("Second update"),
+	})
+	if err != nil {
+		t.Fatalf("UpdateContact (noETagOnPut): %v", err)
+	}
+	if updated2.ETag == "" || etagsEqual(updated2.ETag, prevETag) {
+		t.Fatalf("expected refreshed post-PUT ETag != %q, got %q", prevETag, updated2.ETag)
+	}
+
+	// 5. DeleteContact rejects stale ETag and sends quoted If-Match on valid delete.
+	if _, err := svc.DeleteContact(ctx, DeleteContactRequest{
+		ContactPath: created.ContactPath,
+		ConfirmName: "Grace Hopper",
+		ETag:        prevETag, // stale
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict on stale ETag delete, got %v", err)
+	}
+	delRes, err := svc.DeleteContact(ctx, DeleteContactRequest{
+		ContactPath: created.ContactPath,
+		ConfirmName: "grace hopper", // case-insensitive match
+		ETag:        updated2.ETag,
+	})
+	if err != nil || !delRes.Deleted || delRes.FullName != "Grace Hopper" {
+		t.Fatalf("DeleteContact with valid ETag+ConfirmName failed: (%+v, %v)", delRes, err)
+	}
+	pod.mu.Lock()
+	delIfMatch := pod.lastDelIfMatch
+	pod.mu.Unlock()
+	if !strings.HasPrefix(delIfMatch, `"`) || !strings.HasSuffix(delIfMatch, `"`) {
+		t.Fatalf("DeleteContact must send quoted If-Match, got %q", delIfMatch)
+	}
+}
+
+func TestDeleteGuardsAndGroupProtection(t *testing.T) {
+	pod := newMockPodServer(t, nil)
+	personPath := testBookPath + "person.vcf"
+	groupPath := testBookPath + "family-group.vcf"
+	pod.seedCard(personPath, "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:p-1\r\nN:Doe;Jane;;;\r\nFN:Jane Doe\r\nEND:VCARD\r\n")
+	pod.seedCard(groupPath, "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:g-1\r\nFN:Family List\r\nX-ADDRESSBOOKSERVER-KIND:group\r\nEND:VCARD\r\n")
+
+	disc := newMockDiscoveryServer(t, pod.server.URL)
+	svc := NewService(testConfig(disc.server.URL, false))
+	ctx := context.Background()
+
+	// 1. Collection path (ending in "/") must be rejected before any HTTP call.
+	if _, err := svc.DeleteContact(ctx, DeleteContactRequest{ContactPath: testBookPath, ConfirmName: "Contacts"}); !errors.Is(err, ErrValidation) {
+		t.Fatalf("expected ErrValidation when passing collection path to DeleteContact, got %v", err)
+	}
+
+	// 2. Missing or mismatched ConfirmName must fail with ErrConfirmationRequired (and zero PII in error!).
+	_, err := svc.DeleteContact(ctx, DeleteContactRequest{ContactPath: personPath})
+	if !errors.Is(err, ErrConfirmationRequired) {
+		t.Fatalf("expected ErrConfirmationRequired without ConfirmName, got %v", err)
+	}
+	if strings.Contains(err.Error(), "Jane Doe") {
+		t.Errorf("ErrConfirmationRequired must not leak contact FullName into error string: %v", err)
+	}
+
+	_, err = svc.DeleteContact(ctx, DeleteContactRequest{ContactPath: personPath, ConfirmName: "Wrong Name"})
+	if !errors.Is(err, ErrConfirmationRequired) {
+		t.Fatalf("expected ErrConfirmationRequired with wrong ConfirmName, got %v", err)
+	}
+	if strings.Contains(err.Error(), "Jane Doe") || strings.Contains(err.Error(), "Wrong Name") {
+		t.Errorf("ErrConfirmationRequired must not echo names into error string: %v", err)
+	}
+
+	// 3. Apple Group card must be protected from deletion.
+	if _, err := svc.DeleteContact(ctx, DeleteContactRequest{ContactPath: groupPath, ConfirmName: "Family List"}); !errors.Is(err, ErrGroupProtected) {
+		t.Fatalf("expected ErrGroupProtected for group vCard, got %v", err)
+	}
+	// DryRun preview on group card still succeeds and reports IsGroup=true.
+	dryGrp, err := svc.DeleteContact(ctx, DeleteContactRequest{ContactPath: groupPath, DryRun: true})
+	if err != nil || !dryGrp.DryRun || !dryGrp.IsGroup {
+		t.Fatalf("expected dry_run preview of group card to report IsGroup=true, got (%+v, %v)", dryGrp, err)
+	}
+
+	// 4. UID-based delete with matching ConfirmName succeeds.
+	delRes, err := svc.DeleteContact(ctx, DeleteContactRequest{UID: "p-1", ConfirmName: "Jane Doe"})
+	if err != nil || !delRes.Deleted || delRes.ContactPath != personPath {
+		t.Fatalf("DeleteContact by UID failed: (%+v, %v)", delRes, err)
+	}
+}
+
+func TestSearchGroupFilterScopedFallbackPartialDecodeAndMultiBookWarnings(t *testing.T) {
+	book2Path := "/123456789/carddavhome/shared/"
+	pod := newMockPodServer(t, []AddressBook{
+		{Path: testBookPath, Name: "Contacts"},
+		{Path: book2Path, Name: "Shared"},
+	})
+	pod.seedCard(testBookPath+"valid.vcf", "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:v1\r\nN:Valid;Vera;;;\r\nFN:Vera Valid\r\nEND:VCARD\r\n")
+	pod.seedCard(testBookPath+"group.vcf", "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:g1\r\nFN:VIP Group\r\nX-ADDRESSBOOKSERVER-KIND:group\r\nEND:VCARD\r\n")
+	// Seed a corrupt vCard alongside valid.vcf to verify partial-decode tolerance!
+	pod.seedCard(testBookPath+"corrupt.vcf", "NOT A VALID VCARD PAYLOAD")
+
+	pod.mu.Lock()
+	pod.rejectScopedProps = true // Force fallback from scoped Props to AllProp: true
+	pod.bookErrors[book2Path] = http.StatusInternalServerError
+	pod.mu.Unlock()
+
+	disc := newMockDiscoveryServer(t, pod.server.URL)
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	svc := NewService(testConfig(disc.server.URL, false), WithLogger(logger))
+	ctx := httpx.WithRequestID(context.Background(), "req-search-resilience")
+
+	// Default search excludes group cards, recovers from scoped-props 400, tolerates corrupt vCard + failed secondary book.
+	res, err := svc.SearchContacts(ctx, SearchContactsRequest{})
+	if err != nil {
+		t.Fatalf("SearchContacts should survive partial decode and secondary book error: %v", err)
+	}
+	if len(res.Contacts) != 1 || res.Contacts[0].UID != "v1" {
+		t.Fatalf("expected only Vera Valid (group excluded), got %+v", res.Contacts)
+	}
+	if len(res.Warnings) < 2 {
+		t.Fatalf("expected warnings for partial decode and secondary book failure, got %+v", res.Warnings)
+	}
+
+	// IncludeGroups=true surfaces the Apple group card with IsGroup=true.
+	withGroups, err := svc.SearchContacts(ctx, SearchContactsRequest{AddressBookPath: testBookPath, IncludeGroups: true})
+	if err != nil {
+		t.Fatalf("SearchContacts(IncludeGroups=true): %v", err)
+	}
+	if len(withGroups.Contacts) != 2 {
+		t.Fatalf("expected 2 entries with IncludeGroups=true, got %+v", withGroups.Contacts)
+	}
+
+	// Verify logs contain request_id & decode_partial/fallback events with zero PII.
+	logged := logBuf.String()
+	if !strings.Contains(logged, "carddav_scoped_props_fallback") || !strings.Contains(logged, "carddav_partial_decode_warning") {
+		t.Errorf("expected diagnostic fallback & partial decode logs, got:\n%s", logged)
+	}
+	if strings.Contains(logged, "Vera Valid") || strings.Contains(logged, "VIP Group") {
+		t.Errorf("logs must not contain contact names:\n%s", logged)
+	}
+
+	// All-read-only address books fail fast on CreateContact without issuing PUT.
+	roPod := newMockPodServer(t, []AddressBook{
+		{Path: testBookPath, Name: "ReadOnly Book", ReadOnly: true},
+	})
+	roDisc := newMockDiscoveryServer(t, roPod.server.URL)
+	roSvc := NewService(testConfig(roDisc.server.URL, false))
+	if _, err := roSvc.CreateContact(ctx, CreateContactRequest{FullName: "Test"}); !errors.Is(err, ErrValidation) {
+		t.Fatalf("expected ErrValidation when all address books are read-only, got %v", err)
+	}
+	if roPod.writeCount.Load() != 0 {
+		t.Fatalf("expected 0 PUT calls when all address books are read-only, got %d", roPod.writeCount.Load())
 	}
 }

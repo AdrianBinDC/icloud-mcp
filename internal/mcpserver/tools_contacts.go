@@ -169,7 +169,7 @@ func registerContactsTools(srv *mcp.Server, deps Deps) {
 		meta.Add(slog.Bool("all_address_books", args.AddressBookPath == ""))
 		meta.Add(slog.Int("limit", args.Limit))
 
-		results, err := deps.Contacts.SearchContacts(ctx, contacts.SearchContactsRequest{
+		res, err := deps.Contacts.SearchContacts(ctx, contacts.SearchContactsRequest{
 			Query:           args.Query,
 			AddressBookPath: args.AddressBookPath,
 			Limit:           args.Limit,
@@ -177,11 +177,11 @@ func registerContactsTools(srv *mcp.Server, deps Deps) {
 		if err != nil {
 			return nil, err
 		}
-		if results == nil {
-			results = []contacts.ContactSummary{}
+		if res.Contacts == nil {
+			res.Contacts = []contacts.ContactSummary{}
 		}
-		meta.Add(slog.Int("result_count", len(results)))
-		return map[string]any{"contacts": results, "count": len(results)}, nil
+		meta.Add(slog.Int("result_count", len(res.Contacts)))
+		return res, nil
 	})
 
 	addLoggedTool(srv, deps, &mcp.Tool{
@@ -283,9 +283,8 @@ func registerContactsTools(srv *mcp.Server, deps Deps) {
 		ctx, cancel := withOpTimeout(ctx, deps.Config)
 		defer cancel()
 
-		if err := deps.Contacts.DeleteContact(ctx, args.ContactPath); err != nil {
-			return nil, err
-		}
-		return map[string]any{"deleted": true, "contact_path": args.ContactPath}, nil
+		return deps.Contacts.DeleteContact(ctx, contacts.DeleteContactRequest{
+			ContactPath: args.ContactPath,
+		})
 	})
 }
