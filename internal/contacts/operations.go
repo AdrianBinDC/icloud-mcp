@@ -75,8 +75,8 @@ type UpdateContactRequest struct {
 
 // ListAddressBooks discovers and returns all CardDAV address books for the account.
 func (s *Service) ListAddressBooks(ctx context.Context) ([]AddressBook, error) {
-	return withSession(ctx, s, func(sess *cardDAVSession) ([]AddressBook, error) {
-		rawBooks, err := sess.client.FindAddressBooks(ctx, sess.homeSetPath)
+	return withSessionRetry404(ctx, s, func(rctx context.Context, sess *cardDAVSession) ([]AddressBook, error) {
+		rawBooks, err := sess.client.FindAddressBooks(rctx, sess.homeSetPath)
 		if err != nil {
 			return nil, fmt.Errorf("contacts: find address books: %w", err)
 		}
@@ -109,8 +109,8 @@ func (s *Service) SearchContacts(ctx context.Context, req SearchContactsRequest)
 		limit = maxSearchLimit
 	}
 
-	return withSession(ctx, s, func(sess *cardDAVSession) ([]ContactSummary, error) {
-		bookPaths, err := targetAddressBookPaths(ctx, sess, req.AddressBookPath)
+	return withSession(ctx, s, func(rctx context.Context, sess *cardDAVSession) ([]ContactSummary, error) {
+		bookPaths, err := targetAddressBookPaths(rctx, sess, req.AddressBookPath)
 		if err != nil {
 			return nil, err
 		}
@@ -121,7 +121,7 @@ func (s *Service) SearchContacts(ctx context.Context, req SearchContactsRequest)
 
 		results := make([]ContactSummary, 0)
 		for _, bookPath := range bookPaths {
-			objs, err := sess.client.QueryAddressBook(ctx, bookPath, query)
+			objs, err := sess.client.QueryAddressBook(rctx, bookPath, query)
 			if err != nil {
 				return nil, fmt.Errorf("contacts: query address book %q: %w", bookPath, err)
 			}
@@ -163,9 +163,9 @@ func (s *Service) GetContact(ctx context.Context, req GetContactRequest) (*Conta
 		return nil, fmt.Errorf("contacts: either contact_path or uid is required")
 	}
 
-	return withSession(ctx, s, func(sess *cardDAVSession) (*ContactDetail, error) {
+	return withSession(ctx, s, func(rctx context.Context, sess *cardDAVSession) (*ContactDetail, error) {
 		if contactPath != "" {
-			obj, err := sess.client.GetAddressObject(ctx, contactPath)
+			obj, err := s.getAddressObjectWithRetry(rctx, sess, contactPath)
 			if err != nil {
 				return nil, fmt.Errorf("contacts: get contact %q: %w", contactPath, err)
 			}
@@ -176,7 +176,7 @@ func (s *Service) GetContact(ctx context.Context, req GetContactRequest) (*Conta
 			return cardToDetail(p, obj.ETag, obj.Card), nil
 		}
 
-		bookPaths, err := targetAddressBookPaths(ctx, sess, req.AddressBookPath)
+		bookPaths, err := targetAddressBookPaths(rctx, sess, req.AddressBookPath)
 		if err != nil {
 			return nil, err
 		}
@@ -184,7 +184,7 @@ func (s *Service) GetContact(ctx context.Context, req GetContactRequest) (*Conta
 			DataRequest: carddav.AddressDataRequest{AllProp: true},
 		}
 		for _, bookPath := range bookPaths {
-			objs, err := sess.client.QueryAddressBook(ctx, bookPath, query)
+			objs, err := sess.client.QueryAddressBook(rctx, bookPath, query)
 			if err != nil {
 				return nil, fmt.Errorf("contacts: query address book %q for UID %q: %w", bookPath, uid, err)
 			}
@@ -215,10 +215,10 @@ func (s *Service) CreateContact(ctx context.Context, req CreateContactRequest) (
 	uid := uuid.NewString()
 	card := buildNewVCard(uid, req, time.Now().UTC())
 
-	return withSession(ctx, s, func(sess *cardDAVSession) (*ContactDetail, error) {
+	return withSession(ctx, s, func(rctx context.Context, sess *cardDAVSession) (*ContactDetail, error) {
 		bookPath := strings.TrimSpace(req.AddressBookPath)
 		if bookPath == "" {
-			books, err := sess.client.FindAddressBooks(ctx, sess.homeSetPath)
+			books, err := sess.client.FindAddressBooks(rctx, sess.homeSetPath)
 			if err != nil {
 				return nil, fmt.Errorf("contacts: find default address book: %w", err)
 			}
@@ -237,7 +237,7 @@ func (s *Service) CreateContact(ctx context.Context, req CreateContactRequest) (
 		}
 
 		contactPath := joinDAVPath(bookPath, uid+".vcf")
-		saved, err := sess.client.PutAddressObject(ctx, contactPath, card, nil)
+		saved, err := sess.client.PutAddressObject(rctx, contactPath, card, nil)
 		if err != nil {
 			return nil, fmt.Errorf("contacts: put contact %q: %w", contactPath, err)
 		}
@@ -263,8 +263,8 @@ func (s *Service) UpdateContact(ctx context.Context, req UpdateContactRequest) (
 		return nil, fmt.Errorf("contacts: contact_path is required")
 	}
 
-	return withSession(ctx, s, func(sess *cardDAVSession) (*ContactDetail, error) {
-		existing, err := sess.client.GetAddressObject(ctx, contactPath)
+	return withSession(ctx, s, func(rctx context.Context, sess *cardDAVSession) (*ContactDetail, error) {
+		existing, err := s.getAddressObjectWithRetry(rctx, sess, contactPath)
 		if err != nil {
 			return nil, fmt.Errorf("contacts: fetch contact %q for update: %w", contactPath, err)
 		}
@@ -274,7 +274,7 @@ func (s *Service) UpdateContact(ctx context.Context, req UpdateContactRequest) (
 
 		patchVCard(existing.Card, req, time.Now().UTC())
 
-		saved, err := sess.client.PutAddressObject(ctx, contactPath, existing.Card, nil)
+		saved, err := sess.client.PutAddressObject(rctx, contactPath, existing.Card, nil)
 		if err != nil {
 			return nil, fmt.Errorf("contacts: save updated contact %q: %w", contactPath, err)
 		}
@@ -297,8 +297,8 @@ func (s *Service) DeleteContact(ctx context.Context, contactPath string) error {
 		return fmt.Errorf("contacts: contact_path is required")
 	}
 
-	_, err := withSession(ctx, s, func(sess *cardDAVSession) (struct{}, error) {
-		if err := sess.client.RemoveAll(ctx, contactPath, nil); err != nil {
+	_, err := withSession(ctx, s, func(rctx context.Context, sess *cardDAVSession) (struct{}, error) {
+		if err := sess.client.RemoveAll(rctx, contactPath, nil); err != nil {
 			return struct{}{}, fmt.Errorf("contacts: delete contact %q: %w", contactPath, err)
 		}
 		return struct{}{}, nil

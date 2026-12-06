@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/AdrianBinDC/icloud-mcp/internal/config"
+	"github.com/AdrianBinDC/icloud-mcp/internal/httpx"
 	"github.com/emersion/go-vcard"
 )
 
@@ -40,6 +42,7 @@ type mockPodServer struct {
 	cards         map[string]storedCard
 	books         []AddressBook
 	nextStatusErr int
+	nextErrBody   string
 	writeCount    atomic.Int32
 	requestCount  atomic.Int32
 	etagSeq       int
@@ -83,6 +86,14 @@ func (m *mockPodServer) setNextError(status int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.nextStatusErr = status
+	m.nextErrBody = ""
+}
+
+func (m *mockPodServer) setNextErrorWithBody(status int, body string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.nextStatusErr = status
+	m.nextErrBody = body
 }
 
 func (m *mockPodServer) host() string {
@@ -102,9 +113,17 @@ func (m *mockPodServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	m.mu.Lock()
 	if m.nextStatusErr != 0 {
 		code := m.nextStatusErr
+		body := m.nextErrBody
 		m.nextStatusErr = 0
+		m.nextErrBody = ""
 		m.mu.Unlock()
+		if body != "" {
+			w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+		}
 		w.WriteHeader(code)
+		if body != "" {
+			_, _ = io.WriteString(w, body)
+		}
 		return
 	}
 	m.mu.Unlock()
@@ -788,5 +807,125 @@ func TestReadOnlyBlocksWrites(t *testing.T) {
 	}
 	if pod.writeCount.Load() != 0 {
 		t.Fatalf("expected 0 write HTTP calls in read-only mode, got %d", pod.writeCount.Load())
+	}
+}
+
+func TestSingleObject404DoesNotTriggerPodRediscovery(t *testing.T) {
+	pod1 := newMockPodServer(t, nil)
+	pod2 := newMockPodServer(t, nil)
+	disc := newMockDiscoveryServer(t, pod1.server.URL)
+	svc := NewService(testConfig(disc.server.URL, false))
+	ctx := context.Background()
+
+	// Prime cached pod1 session.
+	if _, err := svc.ListAddressBooks(ctx); err != nil {
+		t.Fatalf("initial ListAddressBooks failed: %v", err)
+	}
+	if disc.principalHits.Load() != 1 {
+		t.Fatalf("expected 1 discovery hit, got %d", disc.principalHits.Load())
+	}
+
+	// Single-object 404 must NOT reset session or re-discover.
+	disc.setTargetPodURL(pod2.server.URL)
+	if _, err := svc.GetContact(ctx, GetContactRequest{ContactPath: testBookPath + "missing.vcf"}); err == nil {
+		t.Fatal("expected error for missing contact")
+	}
+	if disc.principalHits.Load() != 1 {
+		t.Fatalf("expected no pod rediscovery on single-object 404, got %d discovery hits", disc.principalHits.Load())
+	}
+	if svc.PodHost() != pod1.host() {
+		t.Fatalf("expected cached pod1 host %q to remain intact, got %q", pod1.host(), svc.PodHost())
+	}
+
+	// Collection-level 404 on ListAddressBooks DOES trigger one-time rediscovery.
+	pod1.setNextError(http.StatusNotFound)
+	if _, err := svc.ListAddressBooks(ctx); err != nil {
+		t.Fatalf("ListAddressBooks after 404 pod migration failed: %v", err)
+	}
+	if disc.principalHits.Load() != 2 {
+		t.Fatalf("expected 2nd discovery hit on collection-level 404, got %d", disc.principalHits.Load())
+	}
+	if svc.PodHost() != pod2.host() {
+		t.Fatalf("expected PodHost %q after rediscovery, got %q", pod2.host(), svc.PodHost())
+	}
+}
+
+func TestTransient400GetRetryAndZeroPIILogging(t *testing.T) {
+	pod := newMockPodServer(t, nil)
+	contactPath := testBookPath + "retry.vcf"
+	pod.seedCard(contactPath, "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:retry-1\r\nN:Secret;Person;;;\r\nFN:Secret Person\r\nEMAIL:secret@example.com\r\nEND:VCARD\r\n")
+	disc := newMockDiscoveryServer(t, pod.server.URL)
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	svc := NewService(testConfig(disc.server.URL, false), WithLogger(logger), WithRetryBackoff(0))
+
+	ctx := httpx.WithRequestID(context.Background(), "req-test-400")
+	// Prime session.
+	if _, err := svc.ListAddressBooks(ctx); err != nil {
+		t.Fatalf("ListAddressBooks: %v", err)
+	}
+
+	// Inject a transient 400 with an XML condition AND a fake PII leak in the body.
+	pod.setNextErrorWithBody(http.StatusBadRequest, `<?xml version="1.0"?><D:error xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav"><C:valid-address-data/>Secret Person secret@example.com</D:error>`)
+
+	got, err := svc.GetContact(ctx, GetContactRequest{ContactPath: contactPath})
+	if err != nil {
+		t.Fatalf("GetContact should recover from transient 400: %v", err)
+	}
+	if got.FullName != "Secret Person" {
+		t.Fatalf("unexpected contact after retry: %+v", got)
+	}
+
+	logged := logBuf.String()
+	for _, want := range []string{"request_id=req-test-400", "carddav_transient_400_retry", "error_kind=upstream_4xx", "dav_status=400", "dav_conditions=valid-address-data"} {
+		if !strings.Contains(logged, want) {
+			t.Errorf("expected log to contain %q, got:\n%s", want, logged)
+		}
+	}
+	for _, forbidden := range []string{"Secret Person", "secret@example.com", "dav_body"} {
+		if strings.Contains(logged, forbidden) {
+			t.Errorf("log must NOT contain %q (zero-PII rule), got:\n%s", forbidden, logged)
+		}
+	}
+}
+
+func TestETagAndErrorKindHelpers(t *testing.T) {
+	if got := string(conditionalMatchETag("abc123")); got != `"abc123"` {
+		t.Errorf("conditionalMatchETag unquoted = %q, want %q", got, `"abc123"`)
+	}
+	if got := string(conditionalMatchETag(`W/"abc123"`)); got != `"abc123"` {
+		t.Errorf("conditionalMatchETag weak = %q, want %q", got, `"abc123"`)
+	}
+	if got := string(conditionalMatchETag("*")); got != "*" {
+		t.Errorf("conditionalMatchETag star = %q, want *", got)
+	}
+	if !etagsEqual(`"abc"`, `W/"abc"`) || !etagsEqual("abc", `"abc"`) || etagsEqual("", "") {
+		t.Errorf("etagsEqual check failed")
+	}
+
+	joined := errors.Join(errors.New("unrelated"), errors.New("412 Precondition Failed"))
+	if code, ok := extractHTTPStatusCode(joined); !ok || code != http.StatusPreconditionFailed {
+		t.Errorf("extractHTTPStatusCode(errors.Join) = (%d, %v), want (412, true)", code, ok)
+	}
+
+	cases := []struct {
+		err  error
+		want string
+	}{
+		{ErrReadOnly, "read_only"},
+		{ErrConflict, "conflict"},
+		{ErrNotFound, "not_found"},
+		{ErrValidation, "validation"},
+		{ErrConfirmationRequired, "confirmation_required"},
+		{ErrGroupProtected, "group_protected"},
+		{context.DeadlineExceeded, "timeout"},
+		{errors.New("401 Unauthorized"), "unauthorized"},
+		{errors.New("503 Service Unavailable"), "upstream_5xx"},
+	}
+	for _, tc := range cases {
+		if got := ErrorKind(tc.err); got != tc.want {
+			t.Errorf("ErrorKind(%v) = %q, want %q", tc.err, got, tc.want)
+		}
 	}
 }
