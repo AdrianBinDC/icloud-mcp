@@ -170,12 +170,12 @@ hermes mcp test icloud
 ### 📇 Contacts (6 Tools)
 | Tool | Mode | What it does |
 |---|---|---|
-| `contacts_list_address_books` | Read | Discover CardDAV address books |
-| `contacts_search_contacts` | Read | Case-insensitive and phone-digits-normalized contact search |
-| `contacts_get_contact` | Read | Fetch full vCard details by `contact_path` or `uid` |
-| `contacts_create_contact` | Write | Create a valid vCard 3.0 contact (`VERSION:3.0`, `UID`, `FN`, `N`) |
-| `contacts_update_contact` | Write | Non-destructive patch preserving `PHOTO`, `UID`, and Apple `X-AB*` fields |
-| `contacts_delete_contact` | Write | Delete a contact `.vcf` object via CardDAV |
+| `contacts_list_address_books` | Read | Discover CardDAV address books sorted deterministically by name then path |
+| `contacts_search_contacts` | Read | Multi-token search across `FN`/`N`/`EMAIL`/`TEL`/`ORG`/`TITLE`/`NICKNAME`/`NOTE`/`ADR`/`URL`/`CATEGORIES`/`X-ABLABEL` + phone-digit normalization, with `limit`/`offset`/`total_matched`/`has_more`/`next_offset` pagination, default Apple group-card filtering (`include_groups`), scoped props (`AllProp` fallback), and partial-failure `warnings` |
+| `contacts_get_contact` | Read | Fetch full vCard details (including yearless `--MM-DD` birthdays, `etag`, `address_book_path`, `is_group`, `has_photo`) by `contact_path` or `uid` (server-side `PropFilter` with case-insensitive fallback) |
+| `contacts_create_contact` | Write | Create a vCard 3.0 contact (`If-None-Match: *`) in a writable address book with `YYYY-MM-DD`/`--MM-DD` birthday validation (`X-APPLE-OMIT-YEAR=1604`), `mobile` → `CELL` normalization, and `X-ABSHOWAS:COMPANY` for org-only cards |
+| `contacts_update_contact` | Write* | Non-destructive patch with `dry_run` (*read-only safe*), ETag `If-Match` locking, preserved `PHOTO`/Apple `X-*` fields, orphaned `X-ABLABEL`/`X-ABADR` pruning, `\;` escape hygiene, org-only `FN` sync, and no-op / blank-item guards |
+| `contacts_delete_contact` | Write* | Delete by `contact_path` or `uid` with `dry_run` (*read-only safe*), explicit `confirm_name` guard, ETag `If-Match` locking, collection-path rejection, and Apple group-card protection |
 
 ---
 
@@ -192,6 +192,9 @@ go test -race -count=1 ./...
 ```bash
 go test -tags=live -v ./cmd/icloud-mcp -run TestLiveSmoke
 ```
+
+### Live Agent Shakedown (Contacts)
+For end-to-end live verification against iCloud CardDAV with a running MCP client (e.g., Hermes Agent) and Docker telemetry/privacy auditing, see [docs/CONTACTS_SHAKEDOWN.md](docs/CONTACTS_SHAKEDOWN.md).
 
 <details>
 <summary><strong>Alternative: Run Bare-Metal via <code>systemd --user</code> (click to expand)</strong></summary>
