@@ -50,7 +50,7 @@ func main() {
 	logger := newLogger(os.Stderr, cfg.LogLevel, cfg.LogFormat)
 
 	mailSvc := mail.NewService(cfg)
-	calSvc := calendar.NewService(cfg)
+	calSvc := calendar.NewService(cfg, calendar.WithLogger(logger))
 	cardSvc := contacts.NewService(cfg)
 
 	if *checkFlag {

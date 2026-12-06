@@ -2,7 +2,9 @@ package httpx
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -10,6 +12,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestBearerAuthMiddleware(t *testing.T) {
@@ -247,6 +250,213 @@ func TestDAVHTTPClientRedirectsAndSecurity(t *testing.T) {
 		resp.Body.Close()
 		if sawAuth != "" {
 			t.Errorf("expected Authorization header stripped for untrusted host, got %q", sawAuth)
+		}
+	})
+}
+
+type trackingReadCloser struct {
+	io.Reader
+	closed bool
+}
+
+func (c *trackingReadCloser) Close() error {
+	c.closed = true
+	return nil
+}
+
+func TestDAVErrorRecordingAndFormatting(t *testing.T) {
+	t.Run("captures DAV XML error conditions and leaves response body readable", func(t *testing.T) {
+		xmlBody := `<D:error xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><C:no-uid-conflict><D:href>/cal/a.ics</D:href></C:no-uid-conflict></D:error>`
+		origBody := &trackingReadCloser{Reader: strings.NewReader(xmlBody)}
+
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusPreconditionFailed,
+				Status:     "412 Precondition Failed",
+				Header:     http.Header{"Content-Type": []string{"application/xml"}},
+				Body:       origBody,
+				Request:    r,
+			}, nil
+		})
+
+		client := NewDAVHTTPClientWithTransport("https://caldav.icloud.com", "alice@icloud.com", "app-pass", 5*time.Second, rt)
+		ctx := WithDAVErrorRecorder(context.Background())
+		req, err := http.NewRequestWithContext(ctx, http.MethodPut, "https://caldav.icloud.com/cal/a.ics", strings.NewReader("BEGIN:VCALENDAR"))
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("client.Do() error: %v", err)
+		}
+		gotBody, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read response body: %v", err)
+		}
+		if err := resp.Body.Close(); err != nil {
+			t.Fatalf("close response body: %v", err)
+		}
+		if !origBody.closed {
+			t.Errorf("expected underlying response body to be closed")
+		}
+		if string(gotBody) != xmlBody {
+			t.Errorf("downstream response body = %q, want %q", string(gotBody), xmlBody)
+		}
+
+		detail, ok := LastDAVError(ctx)
+		if !ok {
+			t.Fatal("expected DAV error detail to be recorded")
+		}
+		if detail.Method != http.MethodPut {
+			t.Errorf("detail.Method = %q, want PUT", detail.Method)
+		}
+		if detail.StatusCode != http.StatusPreconditionFailed {
+			t.Errorf("detail.StatusCode = %d, want 412", detail.StatusCode)
+		}
+		if detail.Status != "412 Precondition Failed" {
+			t.Errorf("detail.Status = %q, want %q", detail.Status, "412 Precondition Failed")
+		}
+		if len(detail.XMLConditions) != 1 || detail.XMLConditions[0] != "no-uid-conflict" {
+			t.Errorf("detail.XMLConditions = %v, want [no-uid-conflict]", detail.XMLConditions)
+		}
+
+		baseErr := errors.New("412 Precondition Failed")
+		wrapped := FormatDAVError(ctx, baseErr)
+		if !errors.Is(wrapped, baseErr) {
+			t.Errorf("expected FormatDAVError to preserve errors.Is unwrapping")
+		}
+		if !strings.Contains(wrapped.Error(), "(upstream: no-uid-conflict)") {
+			t.Errorf("formatted error = %q, want substring %q", wrapped.Error(), "(upstream: no-uid-conflict)")
+		}
+		if again := FormatDAVError(ctx, wrapped); again.Error() != wrapped.Error() {
+			t.Errorf("expected FormatDAVError not to duplicate upstream detail, got %q", again.Error())
+		}
+		if FormatDAVError(ctx, nil) != nil {
+			t.Errorf("expected FormatDAVError(ctx, nil) == nil")
+		}
+
+		nestedCtx := WithDAVErrorRecorder(ctx)
+		if _, hasNested := LastDAVError(nestedCtx); hasNested {
+			t.Errorf("expected nested WithDAVErrorRecorder context to start fresh")
+		}
+		if _, stillHasParent := LastDAVError(ctx); !stillHasParent {
+			t.Errorf("expected parent context error to remain intact")
+		}
+
+		ResetDAVError(ctx)
+		if _, hasAfterReset := LastDAVError(ctx); hasAfterReset {
+			t.Errorf("expected ResetDAVError to clear recorded error")
+		}
+	})
+
+	t.Run("captures plain-text 400 Bad Request body and truncates long bodies cleanly", func(t *testing.T) {
+		longBody := "  Invalid\n\tcalendar   payload: " + strings.Repeat("a", 9000) + "-END"
+
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusBadRequest,
+				Status:     "400 Bad Request",
+				Header:     http.Header{"Content-Type": []string{"text/plain"}},
+				Body:       io.NopCloser(strings.NewReader(longBody)),
+				Request:    r,
+			}, nil
+		})
+
+		client := NewDAVHTTPClientWithTransport("https://caldav.icloud.com", "alice@icloud.com", "app-pass", 5*time.Second, rt)
+		ctx := WithDAVErrorRecorder(context.Background())
+		req, err := http.NewRequestWithContext(ctx, http.MethodPut, "https://caldav.icloud.com/cal/bad.ics", nil)
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("client.Do() error: %v", err)
+		}
+		gotBody, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read response body: %v", err)
+		}
+		_ = resp.Body.Close()
+
+		if string(gotBody) != longBody {
+			t.Errorf("downstream response body length = %d, want %d", len(gotBody), len(longBody))
+		}
+
+		detail, ok := LastDAVError(ctx)
+		if !ok {
+			t.Fatal("expected DAV error detail to be recorded")
+		}
+		if detail.StatusCode != http.StatusBadRequest {
+			t.Errorf("detail.StatusCode = %d, want 400", detail.StatusCode)
+		}
+		if len(detail.XMLConditions) != 0 {
+			t.Errorf("expected no XMLConditions for plain text, got %v", detail.XMLConditions)
+		}
+		if !strings.HasPrefix(detail.BodySnippet, "Invalid calendar payload: a") {
+			t.Errorf("expected whitespace-collapsed BodySnippet prefix, got %q", detail.BodySnippet)
+		}
+		if gotRunes := utf8.RuneCountInString(detail.BodySnippet); gotRunes != 300 {
+			t.Errorf("BodySnippet rune count = %d, want 300", gotRunes)
+		}
+		if !strings.HasSuffix(detail.BodySnippet, "...") {
+			t.Errorf("expected truncated BodySnippet to end with ..., got %q", detail.BodySnippet[len(detail.BodySnippet)-10:])
+		}
+
+		baseErr := errors.New("400 Bad Request")
+		wrapped := FormatDAVError(ctx, baseErr)
+		if !errors.Is(wrapped, baseErr) {
+			t.Errorf("expected FormatDAVError to preserve errors.Is unwrapping")
+		}
+		if !strings.Contains(wrapped.Error(), "(upstream: Invalid calendar payload: ") {
+			t.Errorf("formatted error = %q, want upstream plain-text snippet", wrapped.Error())
+		}
+	})
+
+	t.Run("works cleanly when no recorder is attached to context", func(t *testing.T) {
+		bodyText := "upstream failure without recorder"
+		origBody := &trackingReadCloser{Reader: strings.NewReader(bodyText)}
+
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusInternalServerError,
+				Status:     "500 Internal Server Error",
+				Header:     make(http.Header),
+				Body:       origBody,
+				Request:    r,
+			}, nil
+		})
+
+		client := NewDAVHTTPClientWithTransport("https://caldav.icloud.com", "alice@icloud.com", "app-pass", 5*time.Second, rt)
+		ctx := context.Background()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://caldav.icloud.com/cal/", nil)
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("client.Do() error: %v", err)
+		}
+		gotBody, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read response body: %v", err)
+		}
+		_ = resp.Body.Close()
+
+		if string(gotBody) != bodyText {
+			t.Errorf("downstream response body = %q, want %q", string(gotBody), bodyText)
+		}
+		if !origBody.closed {
+			t.Errorf("expected underlying response body to be closed")
+		}
+		if _, ok := LastDAVError(ctx); ok {
+			t.Errorf("expected no recorded DAV error when no recorder is attached")
+		}
+		baseErr := errors.New("server error")
+		if got := FormatDAVError(ctx, baseErr); got != baseErr {
+			t.Errorf("expected FormatDAVError without recorder to return original error, got %v", got)
 		}
 	})
 }

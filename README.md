@@ -9,7 +9,7 @@
 ## ✨ Why `icloud-mcp`?
 
 - **📬 Smarter Mail & One-Click Unsubscribe** — Built-in newsletter detection (`List-Unsubscribe` / `List-ID`) lets agents triage your inbox in a single call and automatically unsubscribe via **RFC 8058 One-Click `POST`** (with SSRF protection) or **RFC 2369 `mailto:`** — no browser needed.
-- **📅 Real Recurring Calendar Support** — Expands RFC 5545 `RRULE`, `EXDATE`, and `TZID` occurrences into concrete dates so *"what's on my calendar today?"* actually works, while preserving Apple `X-*` properties on edits.
+- **📅 Real Recurring Calendar Support** — Expands RFC 5545 `RRULE`, `EXDATE`, `RECURRENCE-ID`, and `TZID` occurrences into concrete dates so *"what's on my calendar today?"* actually works, with single-instance edits/cancellations, cross-calendar moves, RSVP responses, ETag locking, and preserved Apple `X-*` properties.
 - **📇 Lossless vCard 3.0 Contacts** — Fast case-insensitive & phone-digit-normalized search, plus non-destructive updates that never wipe contact `PHOTO`s or Apple `X-ABLabel` fields.
 - **🔒 Built for Autonomous Agents** — Keeps your Apple App-Specific Password locked inside a hardened, read-only, non-root `distroless` container (`~14 MB`), while clients only see a revocable `MCP_AUTH_TOKEN` Bearer token. Includes server-side `ICLOUD_READ_ONLY` and `ICLOUD_DISABLE_SEND` kill-switches.
 - **🩺 Zero-Guesswork Diagnostics** — Run `icloud-mcp --check` to test IMAP, SMTP STARTTLS, CalDAV pod discovery, and CardDAV in 2 seconds before hooking up a client.
@@ -99,7 +99,7 @@ Verify & reload:
 ```bash
 hermes mcp test icloud
 ```
-*(In an already-open Hermes session, run `/reload-mcp` to pick up all 23 tools immediately.)*
+*(In an already-open Hermes session, run `/reload-mcp` to pick up all 26 tools immediately.)*
 
 ### Any Streamable HTTP MCP Client (JSON)
 ```json
@@ -137,7 +137,7 @@ hermes mcp test icloud
 
 ---
 
-## 🛠️ Tool Reference (23 Tools)
+## 🛠️ Tool Reference (26 Tools)
 
 ### 📬 Mail (11 Tools)
 | Tool | Mode | What it does |
@@ -154,15 +154,18 @@ hermes mcp test icloud
 | `mail_move_by_filter` | Write* | Server-side bulk move by filter to `destination_mailbox` with `dry_run` grouped sender breakdown |
 | `mail_unsubscribe` | Write* | 3-tier unsubscribe: RFC 8058 One-Click `POST` (SSRF-safe) → RFC 2369 `mailto:` → manual link; supports `dry_run` (*read-only safe*) and `archive_after` |
 
-### 📅 Calendar (6 Tools)
+### 📅 Calendar (9 Tools)
 | Tool | Mode | What it does |
 |---|---|---|
 | `calendar_list_calendars` | Read | Discover `VEVENT`-capable calendars (skips `/inbox/`, `/outbox/`, and legacy `VTODO` lists) |
-| `calendar_list_events` | Read | Time-range query with RFC 5545 `RRULE`/`EXDATE`/`TZID` expansion into concrete occurrences |
-| `calendar_get_event` | Read | Fetch full event details by `event_path` or `calendar_path` + `uid` |
-| `calendar_create_event` | Write | Create a `VEVENT` with timezone, attendees, `RRULE`, and `VALARM` reminder |
-| `calendar_update_event` | Write | Non-destructive patch preserving Apple `X-*` properties and incrementing `SEQUENCE` |
-| `calendar_delete_event` | Write | Delete an event `.ics` object via CalDAV |
+| `calendar_list_events` | Read | Parallel multi-calendar time-range query with RFC 5545 `RRULE`/`EXDATE`/`RECURRENCE-ID`/`TZID` expansion, `timezone`, `limit`, `total_matched`/`has_more`, and partial-failure `warnings` |
+| `calendar_get_event` | Read | Fetch full event details (including `exdates`, `overrides`, `status`, `transparency`, `etag`) by `event_path` or `calendar_path` + `uid` |
+| `calendar_create_event` | Write | Create a `VEVENT` (auto-selects default writable calendar if omitted) with timezone, `status`, `transparency`, attendees, `RRULE`, and single or multiple `VALARM` reminders |
+| `calendar_update_event` | Write | Non-destructive patch preserving Apple `X-*` properties and incrementing `SEQUENCE`; supports single-instance `recurrence_id` overrides, ETag locking, `status`/`transparency`, and clearing/replacing reminders |
+| `calendar_delete_event` | Write* | Delete by `event_path` or `uid` with `dry_run` (*read-only safe*), single-occurrence `recurrence_id` exclusion (`EXDATE`), `delete_series` guard, and ETag locking |
+| `calendar_move_event` | Write* | Losslessly move an event `.ics` (including overrides, alarms, and Apple `X-*` properties) to another calendar with `dry_run` (*read-only safe*) and ETag locking |
+| `calendar_delete_calendar` | Write* | Delete an entire calendar collection and all its events with `dry_run` (*read-only safe*), `confirm_calendar_name` guard, and read-only / last-writable-calendar protection |
+| `calendar_respond_event` | Write | RSVP (`accepted`, `declined`, `tentative`) to an invitation or a single recurring occurrence (`recurrence_id`) via `ATTENDEE` `PARTSTAT` update |
 
 ### 📇 Contacts (6 Tools)
 | Tool | Mode | What it does |

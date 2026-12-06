@@ -7,53 +7,91 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/AdrianBinDC/icloud-mcp/internal/config"
 	"github.com/AdrianBinDC/icloud-mcp/internal/httpx"
+	"github.com/emersion/go-webdav"
 	"github.com/emersion/go-webdav/caldav"
 )
+
+const defaultFetchRetryBackoff = 150 * time.Millisecond
 
 // ErrReadOnly is returned when a mutating calendar operation is attempted while ICLOUD_READ_ONLY is true.
 var ErrReadOnly = errors.New("calendar write blocked: ICLOUD_READ_ONLY is enabled")
 
+// ErrConflict is returned when an ETag / If-Match precondition fails due to a concurrent modification.
+var ErrConflict = errors.New("calendar event was modified concurrently (ETag mismatch); re-fetch and retry")
+
+// ServiceOption customizes a calendar Service.
+type ServiceOption func(*Service)
+
+// WithLogger attaches a structured logger for non-PII diagnostic events (retries, fallbacks, upstream errors).
+func WithLogger(logger *slog.Logger) ServiceOption {
+	return func(s *Service) {
+		s.logger = logger
+	}
+}
+
+// WithRetryBackoff overrides the transient-fetch retry delay (primarily for fast deterministic tests).
+func WithRetryBackoff(d time.Duration) ServiceOption {
+	return func(s *Service) {
+		if d >= 0 {
+			s.retryBackoff = d
+		}
+	}
+}
+
 // Service provides high-level CalDAV calendar operations against Apple iCloud.
 type Service struct {
-	cfg        config.Config
-	httpClient *http.Client
+	cfg          config.Config
+	httpClient   *http.Client
+	logger       *slog.Logger
+	retryBackoff time.Duration
 
 	mu          sync.RWMutex
 	podClient   *caldav.Client
 	homeSetPath string
 	podHost     string
+	podOrigin   string
 }
 
 type session struct {
 	client      *caldav.Client
 	homeSetPath string
 	podHost     string
+	podOrigin   string
 }
 
 // NewService constructs a Calendar Service using the iCloud-aware DAV HTTP client.
-func NewService(cfg config.Config) *Service {
+func NewService(cfg config.Config, opts ...ServiceOption) *Service {
 	httpClient := httpx.NewDAVHTTPClient(cfg.CalDAVURL, cfg.Email, cfg.AppPassword, cfg.OpTimeout)
-	return NewServiceWithHTTPClient(cfg, httpClient)
+	return NewServiceWithHTTPClient(cfg, httpClient, opts...)
 }
 
 // NewServiceWithHTTPClient constructs a Calendar Service with a custom *http.Client (useful for tests).
-func NewServiceWithHTTPClient(cfg config.Config, httpClient *http.Client) *Service {
+func NewServiceWithHTTPClient(cfg config.Config, httpClient *http.Client, opts ...ServiceOption) *Service {
 	if httpClient == nil {
 		httpClient = httpx.NewDAVHTTPClient(cfg.CalDAVURL, cfg.Email, cfg.AppPassword, cfg.OpTimeout)
 	}
-	return &Service{
-		cfg:        cfg,
-		httpClient: httpClient,
+	s := &Service{
+		cfg:          cfg,
+		httpClient:   httpClient,
+		retryBackoff: defaultFetchRetryBackoff,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	return s
 }
 
 // PodHost returns the discovered regional CalDAV pod host (empty until first discovery).
@@ -75,6 +113,7 @@ func (s *Service) resetSession() {
 	s.podClient = nil
 	s.homeSetPath = ""
 	s.podHost = ""
+	s.podOrigin = ""
 }
 
 func (s *Service) getSession(ctx context.Context) (session, error) {
@@ -84,6 +123,7 @@ func (s *Service) getSession(ctx context.Context) (session, error) {
 			client:      s.podClient,
 			homeSetPath: s.homeSetPath,
 			podHost:     s.podHost,
+			podOrigin:   s.podOrigin,
 		}
 		s.mu.RUnlock()
 		return sess, nil
@@ -97,6 +137,7 @@ func (s *Service) getSession(ctx context.Context) (session, error) {
 			client:      s.podClient,
 			homeSetPath: s.homeSetPath,
 			podHost:     s.podHost,
+			podOrigin:   s.podOrigin,
 		}, nil
 	}
 
@@ -107,6 +148,7 @@ func (s *Service) getSession(ctx context.Context) (session, error) {
 	s.podClient = sess.client
 	s.homeSetPath = sess.homeSetPath
 	s.podHost = sess.podHost
+	s.podOrigin = sess.podOrigin
 	return sess, nil
 }
 
@@ -169,36 +211,135 @@ func (s *Service) discoverSession(ctx context.Context) (session, error) {
 		client:      podClient,
 		homeSetPath: homeSetPath,
 		podHost:     podHost,
+		podOrigin:   podOrigin,
 	}, nil
 }
 
-// doWithSession runs fn with a cached or freshly discovered pod session.
-// If a cached pod call fails with HTTP 401/404/5xx or a transport error, it resets
-// the cached session, re-discovers once, and retries fn.
-func (s *Service) doWithSession(ctx context.Context, fn func(session) error) error {
+// doWithSession runs fn with a cached or freshly discovered pod session and attaches a
+// per-call DAV error recorder so upstream HTTP error details are surfaced and logged.
+// If a cached pod call fails with HTTP 401/5xx or a transport error, it resets
+// the cached session, re-discovers once, and retries fn. HTTP 404 is NOT treated as
+// a pod migration here because missing .ics objects legitimately return 404.
+func (s *Service) doWithSession(ctx context.Context, fn func(context.Context, session) error) error {
+	return s.doWithSessionOpts(ctx, false, fn)
+}
+
+// doWithSessionRetry404 is like doWithSession but also triggers pod rediscovery on HTTP 404
+// (appropriate for home-set collection discovery such as ListCalendars).
+func (s *Service) doWithSessionRetry404(ctx context.Context, fn func(context.Context, session) error) error {
+	return s.doWithSessionOpts(ctx, true, fn)
+}
+
+func (s *Service) doWithSessionOpts(ctx context.Context, retryOn404 bool, fn func(context.Context, session) error) error {
+	recCtx := httpx.WithDAVErrorRecorder(ctx)
+
 	wasCached := s.hasSession()
-	sess, err := s.getSession(ctx)
+	sess, err := s.getSession(recCtx)
 	if err != nil {
-		return err
+		s.logDAVError(recCtx, "caldav_discovery_failed", "", err)
+		return httpx.FormatDAVError(recCtx, err)
 	}
 
-	err = fn(sess)
+	err = fn(recCtx, sess)
 	if err == nil {
 		return nil
 	}
-	if !wasCached || !isRetryablePodError(ctx, err) {
-		return err
+	if !wasCached || !isRetryablePodError(recCtx, err, retryOn404) {
+		s.logDAVError(recCtx, "caldav_operation_failed", sess.podHost, err)
+		return httpx.FormatDAVError(recCtx, err)
 	}
+
+	s.logDAVError(recCtx, "caldav_pod_rediscovery_triggered", sess.podHost, err)
 
 	s.resetSession()
-	sess, rediscoverErr := s.getSession(ctx)
+	httpx.ResetDAVError(recCtx)
+	newSess, rediscoverErr := s.getSession(recCtx)
 	if rediscoverErr != nil {
-		return fmt.Errorf("re-discover CalDAV pod after error (%v): %w", err, rediscoverErr)
+		s.logDAVError(recCtx, "caldav_pod_rediscovery_failed", sess.podHost, rediscoverErr)
+		return fmt.Errorf("re-discover CalDAV pod after error (%v): %w", err, httpx.FormatDAVError(recCtx, rediscoverErr))
 	}
-	return fn(sess)
+	httpx.ResetDAVError(recCtx)
+	if retryErr := fn(recCtx, newSess); retryErr != nil {
+		s.logDAVError(recCtx, "caldav_operation_failed_after_rediscovery", newSess.podHost, retryErr)
+		return httpx.FormatDAVError(recCtx, retryErr)
+	}
+	return nil
 }
 
-func isRetryablePodError(ctx context.Context, err error) bool {
+func (s *Service) logWarn(ctx context.Context, msg string, attrs ...slog.Attr) {
+	if s.logger == nil {
+		return
+	}
+	all := make([]slog.Attr, 0, len(attrs)+1)
+	if reqID := httpx.RequestIDFromContext(ctx); reqID != "" {
+		all = append(all, slog.String("request_id", reqID))
+	}
+	all = append(all, attrs...)
+	s.logger.LogAttrs(ctx, slog.LevelWarn, msg, all...)
+}
+
+func (s *Service) logDAVError(ctx context.Context, event, podHost string, err error) {
+	if s.logger == nil || err == nil {
+		return
+	}
+	attrs := []slog.Attr{
+		slog.String("event", event),
+		slog.String("error", err.Error()),
+	}
+	if podHost != "" {
+		attrs = append(attrs, slog.String("pod_host", podHost))
+	}
+	if detail, ok := httpx.LastDAVError(ctx); ok {
+		attrs = append(attrs,
+			slog.String("dav_method", detail.Method),
+			slog.Int("dav_status", detail.StatusCode),
+		)
+		if len(detail.XMLConditions) > 0 {
+			attrs = append(attrs, slog.String("dav_conditions", strings.Join(detail.XMLConditions, ",")))
+		}
+		if detail.BodySnippet != "" {
+			attrs = append(attrs, slog.String("dav_body", detail.BodySnippet))
+		}
+	}
+	s.logWarn(ctx, "caldav diagnostic", attrs...)
+}
+
+// moveCalendarObject executes a native WebDAV MOVE request (RFC 4918 §9.9) from srcPath
+// to destPath on the active pod, returning the HTTP status code and any error.
+func (s *Service) moveCalendarObject(ctx context.Context, sess session, srcPath, destPath, ifMatchETag string) (int, error) {
+	origin := strings.TrimRight(sess.podOrigin, "/")
+	if origin == "" {
+		return 0, fmt.Errorf("missing CalDAV pod origin for MOVE")
+	}
+	srcURL := origin + "/" + strings.TrimLeft(srcPath, "/")
+	destURL := origin + "/" + strings.TrimLeft(destPath, "/")
+
+	req, err := http.NewRequestWithContext(ctx, "MOVE", srcURL, nil)
+	if err != nil {
+		return 0, fmt.Errorf("build MOVE request: %w", err)
+	}
+	req.Header.Set("Destination", destURL)
+	req.Header.Set("Overwrite", "F")
+	if match := conditionalMatchETag(ifMatchETag); match.IsSet() {
+		req.Header.Set("If-Match", string(match))
+	}
+
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
+
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return resp.StatusCode, nil
+	}
+	return resp.StatusCode, fmt.Errorf("%d %s", resp.StatusCode, http.StatusText(resp.StatusCode))
+}
+
+func isRetryablePodError(ctx context.Context, err error, retryOn404 bool) bool {
 	if err == nil || ctx.Err() != nil {
 		return false
 	}
@@ -207,7 +348,10 @@ func isRetryablePodError(ctx context.Context, err error) bool {
 	}
 
 	if code, ok := extractHTTPStatusCode(err); ok {
-		return code == http.StatusUnauthorized || code == http.StatusNotFound || (code >= 500 && code <= 599)
+		if code == http.StatusNotFound {
+			return retryOn404
+		}
+		return code == http.StatusUnauthorized || (code >= 500 && code <= 599)
 	}
 
 	var urlErr *url.Error
@@ -242,6 +386,56 @@ func extractHTTPStatusCode(err error) (int, bool) {
 		}
 	}
 	return 0, false
+}
+
+func isBadRequest(err error) bool {
+	if err == nil {
+		return false
+	}
+	code, ok := extractHTTPStatusCode(err)
+	return ok && code == http.StatusBadRequest
+}
+
+func isPreconditionFailed(err error) bool {
+	if err == nil {
+		return false
+	}
+	code, ok := extractHTTPStatusCode(err)
+	return ok && code == http.StatusPreconditionFailed
+}
+
+func normalizeETag(etag string) string {
+	s := strings.TrimSpace(etag)
+	if strings.HasPrefix(s, "W/") || strings.HasPrefix(s, "w/") {
+		s = strings.TrimSpace(s[2:])
+	}
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		s = s[1 : len(s)-1]
+	}
+	return s
+}
+
+func etagsEqual(a, b string) bool {
+	na := normalizeETag(a)
+	nb := normalizeETag(b)
+	return na != "" && nb != "" && na == nb
+}
+
+func conditionalMatchETag(etag string) webdav.ConditionalMatch {
+	s := strings.TrimSpace(etag)
+	if s == "" {
+		return ""
+	}
+	if s == "*" {
+		return webdav.ConditionalMatch("*")
+	}
+	if strings.HasPrefix(s, `"`) && strings.HasSuffix(s, `"`) && len(s) >= 2 {
+		return webdav.ConditionalMatch(s)
+	}
+	if (strings.HasPrefix(s, `W/"`) || strings.HasPrefix(s, `w/"`)) && strings.HasSuffix(s, `"`) && len(s) >= 4 {
+		return webdav.ConditionalMatch(`"` + s[3:len(s)-1] + `"`)
+	}
+	return webdav.ConditionalMatch(`"` + normalizeETag(s) + `"`)
 }
 
 func lastColonSegment(s string) string {

@@ -1,13 +1,47 @@
 package httpx
 
 import (
+	"context"
+	"crypto/rand"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 )
+
+type requestIDKey struct{}
+
+// NewRequestID generates a compact, non-PII correlation ID for tracing logs across HTTP,
+// MCP tool calls, and upstream CalDAV/CardDAV retries or errors.
+func NewRequestID() string {
+	var b [6]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "req-fallback"
+	}
+	return "req-" + hex.EncodeToString(b[:])
+}
+
+// WithRequestID attaches a correlation request ID to ctx.
+func WithRequestID(ctx context.Context, id string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, requestIDKey{}, strings.TrimSpace(id))
+}
+
+// RequestIDFromContext returns the correlation request ID attached to ctx, or "".
+func RequestIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if id, ok := ctx.Value(requestIDKey{}).(string); ok {
+		return id
+	}
+	return ""
+}
 
 // BearerAuth wraps next and enforces Authorization: Bearer <token> when token is non-empty.
 func BearerAuth(token string, next http.Handler) http.Handler {
@@ -97,9 +131,15 @@ func RequestLogger(logger *slog.Logger, next http.Handler) http.Handler {
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
+		reqID := RequestIDFromContext(r.Context())
+		if reqID == "" {
+			reqID = NewRequestID()
+			r = r.WithContext(WithRequestID(r.Context(), reqID))
+		}
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
 		logger.Info("http request",
+			"request_id", reqID,
 			"method", r.Method,
 			"path", r.URL.Path,
 			"status", rec.status,
