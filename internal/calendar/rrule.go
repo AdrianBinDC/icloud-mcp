@@ -19,7 +19,7 @@ type expandedEvent struct {
 
 // expandCalendarObject extracts and expands all VEVENT instances in obj that intersect
 // [windowStart, windowEnd], respecting TZID, EXDATE exclusions, and RECURRENCE-ID overrides.
-func expandCalendarObject(obj caldav.CalendarObject, calendarPath string, windowStart, windowEnd time.Time) []expandedEvent {
+func expandCalendarObject(obj caldav.CalendarObject, calendarPath, calendarName string, windowStart, windowEnd time.Time) []expandedEvent {
 	if obj.Data == nil || obj.Data.Component == nil {
 		return nil
 	}
@@ -48,8 +48,9 @@ func expandCalendarObject(obj caldav.CalendarObject, calendarPath string, window
 			if !overlapsWindow(start, end, windowStart, windowEnd) {
 				continue
 			}
+			recID := formatRecurrenceIDProp(ov.Props.Get(ical.PropRecurrenceID), start.Location(), allDay)
 			results = append(results, expandedEvent{
-				summary:    componentToSummary(ov, obj.Path, calendarPath, start, end, allDay, "", true),
+				summary:    componentToSummary(ov, obj.Path, calendarPath, calendarName, start, end, allDay, "", true, recID, true),
 				sortTime:   start,
 				searchText: buildSearchText(ov),
 			})
@@ -68,7 +69,7 @@ func expandCalendarObject(obj caldav.CalendarObject, calendarPath string, window
 			return nil
 		}
 		return []expandedEvent{{
-			summary:    componentToSummary(master, obj.Path, calendarPath, masterStart, masterEnd, allDay, "", false),
+			summary:    componentToSummary(master, obj.Path, calendarPath, calendarName, masterStart, masterEnd, allDay, "", false, "", false),
 			sortTime:   masterStart,
 			searchText: buildSearchText(master),
 		}}
@@ -77,6 +78,7 @@ func expandCalendarObject(obj caldav.CalendarObject, calendarPath string, window
 	// Index RECURRENCE-ID overrides by normalized recurrence timestamp key.
 	type overrideEntry struct {
 		comp     *ical.Component
+		recID    string
 		consumed bool
 	}
 	overridesByKey := make(map[string]*overrideEntry, len(overrideComps))
@@ -85,7 +87,9 @@ func expandCalendarObject(obj caldav.CalendarObject, calendarPath string, window
 		entry := &overrideEntry{comp: ov}
 		overrideList = append(overrideList, entry)
 		if recProp := ov.Props.Get(ical.PropRecurrenceID); recProp != nil {
+			recAllDay := isAllDayProp(recProp)
 			if recTime, _, parseErr := parsePropDateTime(recProp, masterStart.Location()); parseErr == nil {
+				entry.recID = formatEventTime(recTime, recAllDay)
 				overridesByKey[recurrenceKey(recTime, allDay)] = entry
 			}
 		}
@@ -99,7 +103,7 @@ func expandCalendarObject(obj caldav.CalendarObject, calendarPath string, window
 	ropt, err := rrule.StrToROptionInLocation(rawRRule, startLoc)
 	if err != nil {
 		// Fall back gracefully to returning the unexpanded master event if RRULE is exotic/unparseable.
-		return fallbackMasterEvent(master, obj.Path, calendarPath, masterStart, masterEnd, allDay, rawRRule)
+		return fallbackMasterEvent(master, obj.Path, calendarPath, calendarName, masterStart, masterEnd, allDay, rawRRule)
 	}
 	ropt.Dtstart = masterStart
 	if !ropt.Until.IsZero() {
@@ -108,7 +112,7 @@ func expandCalendarObject(obj caldav.CalendarObject, calendarPath string, window
 
 	rule, err := rrule.NewRRule(*ropt)
 	if err != nil {
-		return fallbackMasterEvent(master, obj.Path, calendarPath, masterStart, masterEnd, allDay, rawRRule)
+		return fallbackMasterEvent(master, obj.Path, calendarPath, calendarName, masterStart, masterEnd, allDay, rawRRule)
 	}
 
 	set := &rrule.Set{}
@@ -161,8 +165,12 @@ func expandCalendarObject(obj caldav.CalendarObject, calendarPath string, window
 				continue
 			}
 			if overlapsWindow(ovStart, ovEnd, windowStart, windowEnd) {
+				recID := ovEntry.recID
+				if recID == "" {
+					recID = formatEventTime(occStart, allDay)
+				}
 				results = append(results, expandedEvent{
-					summary:    componentToSummary(ovEntry.comp, obj.Path, calendarPath, ovStart, ovEnd, ovAllDay, rawRRule, true),
+					summary:    componentToSummary(ovEntry.comp, obj.Path, calendarPath, calendarName, ovStart, ovEnd, ovAllDay, rawRRule, true, recID, true),
 					sortTime:   ovStart,
 					searchText: buildSearchText(ovEntry.comp),
 				})
@@ -182,8 +190,9 @@ func expandCalendarObject(obj caldav.CalendarObject, calendarPath string, window
 			continue
 		}
 
+		recID := formatEventTime(occStart, allDay)
 		results = append(results, expandedEvent{
-			summary:    componentToSummary(master, obj.Path, calendarPath, occStart, occEnd, allDay, rawRRule, true),
+			summary:    componentToSummary(master, obj.Path, calendarPath, calendarName, occStart, occEnd, allDay, rawRRule, true, recID, false),
 			sortTime:   occStart,
 			searchText: masterSearch,
 		})
@@ -200,7 +209,7 @@ func expandCalendarObject(obj caldav.CalendarObject, calendarPath string, window
 		}
 		if overlapsWindow(ovStart, ovEnd, windowStart, windowEnd) {
 			results = append(results, expandedEvent{
-				summary:    componentToSummary(ovEntry.comp, obj.Path, calendarPath, ovStart, ovEnd, ovAllDay, rawRRule, true),
+				summary:    componentToSummary(ovEntry.comp, obj.Path, calendarPath, calendarName, ovStart, ovEnd, ovAllDay, rawRRule, true, ovEntry.recID, true),
 				sortTime:   ovStart,
 				searchText: buildSearchText(ovEntry.comp),
 			})
@@ -210,12 +219,26 @@ func expandCalendarObject(obj caldav.CalendarObject, calendarPath string, window
 	return results
 }
 
-func fallbackMasterEvent(master *ical.Component, eventPath, calendarPath string, start, end time.Time, allDay bool, rawRRule string) []expandedEvent {
+func fallbackMasterEvent(master *ical.Component, eventPath, calendarPath, calendarName string, start, end time.Time, allDay bool, rawRRule string) []expandedEvent {
 	return []expandedEvent{{
-		summary:    componentToSummary(master, eventPath, calendarPath, start, end, allDay, rawRRule, true),
+		summary:    componentToSummary(master, eventPath, calendarPath, calendarName, start, end, allDay, rawRRule, true, formatEventTime(start, allDay), false),
 		sortTime:   start,
 		searchText: buildSearchText(master),
 	}}
+}
+
+func formatRecurrenceIDProp(prop *ical.Prop, fallbackLoc *time.Location, fallbackAllDay bool) string {
+	if prop == nil {
+		return ""
+	}
+	allDay := isAllDayProp(prop)
+	if t, _, err := parsePropDateTime(prop, fallbackLoc); err == nil {
+		return formatEventTime(t, allDay)
+	}
+	if fallbackAllDay {
+		return strings.TrimSpace(prop.Value)
+	}
+	return strings.TrimSpace(prop.Value)
 }
 
 func parseMultiDateProp(prop ical.Prop, fallbackLoc *time.Location) []time.Time {
