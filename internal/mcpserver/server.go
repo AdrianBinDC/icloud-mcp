@@ -49,7 +49,7 @@ func (m *toolMeta) Add(attr slog.Attr) {
 	m.attrs = append(m.attrs, attr)
 }
 
-// NewServer constructs an *mcp.Server with all 21 iCloud tools registered.
+// NewServer constructs an *mcp.Server with all 26 iCloud tools registered.
 func NewServer(deps Deps) *mcp.Server {
 	srv := mcp.NewServer(&mcp.Implementation{
 		Name:    ServerName,
@@ -97,6 +97,10 @@ func addLoggedTool[In any](
 	mcp.AddTool(srv, tool, func(ctx context.Context, _ *mcp.CallToolRequest, args In) (*mcp.CallToolResult, any, error) {
 		start := time.Now()
 		meta := &toolMeta{}
+		// Always mint a fresh per-tool-call request_id so stateful Streamable HTTP sessions
+		// (where the SDK reuses the initialize request context) don't share one stale ID.
+		reqID := httpx.NewRequestID()
+		ctx = httpx.WithRequestID(ctx, reqID)
 
 		out, err := fn(ctx, args, meta)
 		durationMs := time.Since(start).Milliseconds()
@@ -106,19 +110,20 @@ func addLoggedTool[In any](
 			if errors.Is(err, errReadOnlyBlocked) || errors.Is(err, errSendDisabledBlocked) {
 				outcome = "blocked"
 			}
-			logToolCall(deps.Logger, slog.LevelWarn, tool.Name, outcome, durationMs, 0, err, meta.attrs)
+			logToolCall(deps.Logger, slog.LevelWarn, reqID, tool.Name, outcome, durationMs, 0, err, meta.attrs)
 			return nil, nil, err
 		}
 
 		res, respBytes, marshalErr := jsonResultWithSize(out)
 		if marshalErr != nil {
-			logToolCall(deps.Logger, slog.LevelError, tool.Name, "error", durationMs, 0, marshalErr, meta.attrs)
+			logToolCall(deps.Logger, slog.LevelError, reqID, tool.Name, "error", durationMs, 0, marshalErr, meta.attrs)
 			return nil, nil, marshalErr
 		}
 
-		logToolCall(deps.Logger, slog.LevelInfo, tool.Name, "ok", durationMs, respBytes, nil, meta.attrs)
+		logToolCall(deps.Logger, slog.LevelInfo, reqID, tool.Name, "ok", durationMs, respBytes, nil, meta.attrs)
 		if respBytes >= largeResponseWarnBytes && deps.Logger != nil {
 			deps.Logger.Warn("large mcp tool response",
+				"request_id", reqID,
 				"tool", tool.Name,
 				"response_bytes", respBytes,
 				"approx_tokens", respBytes/4,
@@ -131,6 +136,7 @@ func addLoggedTool[In any](
 func logToolCall(
 	logger *slog.Logger,
 	level slog.Level,
+	requestID string,
 	toolName string,
 	outcome string,
 	durationMs int64,
@@ -141,8 +147,9 @@ func logToolCall(
 	if logger == nil {
 		return
 	}
-	attrs := make([]slog.Attr, 0, 6+len(extra))
+	attrs := make([]slog.Attr, 0, 7+len(extra))
 	attrs = append(attrs,
+		slog.String("request_id", requestID),
 		slog.String("tool", toolName),
 		slog.String("outcome", outcome),
 		slog.Int64("duration_ms", durationMs),

@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -72,8 +74,45 @@ func startTestIMAP(t *testing.T, email, pass string) string {
 	return ln.Addr().String()
 }
 
+func xmlEscapeTest(s string) string {
+	var b bytes.Buffer
+	_ = xml.EscapeText(&b, []byte(s))
+	return b.String()
+}
+
 func startTestCalDAV(t *testing.T) *httptest.Server {
 	t.Helper()
+	type mockCal struct {
+		path string
+		name string
+	}
+	var mu sync.RWMutex
+	nextETag := 1
+	calendars := []mockCal{
+		{path: "/calendars/home/", name: "Home"},
+		{path: "/calendars/work/", name: "Work"},
+	}
+	objects := map[string]string{
+		"/calendars/home/invite.ics": strings.Join([]string{
+			"BEGIN:VCALENDAR",
+			"VERSION:2.0",
+			"PRODID:-//test//EN",
+			"BEGIN:VEVENT",
+			"UID:invite-uid-1",
+			"DTSTAMP:20261201T120000Z",
+			"DTSTART:20261215T150000Z",
+			"DTEND:20261215T160000Z",
+			"SUMMARY:Quarterly Planning Invite",
+			"ORGANIZER;CN=Boss:mailto:boss@example.com",
+			"ATTENDEE;CN=Alice;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION:mailto:alice@icloud.com",
+			"END:VEVENT",
+			"END:VCALENDAR",
+		}, "\r\n") + "\r\n",
+	}
+	etags := map[string]string{
+		"/calendars/home/invite.ics": `"etag-invite-1"`,
+	}
+
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == "PROPFIND" && (r.URL.Path == "/" || r.URL.Path == "/.well-known/caldav"):
@@ -103,22 +142,170 @@ func startTestCalDAV(t *testing.T) *httptest.Server {
   </d:response>
 </d:multistatus>`)
 		case r.Method == "PROPFIND" && r.URL.Path == "/calendars/":
+			mu.RLock()
+			var buf bytes.Buffer
+			buf.WriteString(`<?xml version="1.0" encoding="utf-8"?>`)
+			buf.WriteString(`<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">`)
+			for _, cal := range calendars {
+				buf.WriteString(`<d:response>`)
+				buf.WriteString(`<d:href>` + xmlEscapeTest(cal.path) + `</d:href>`)
+				buf.WriteString(`<d:propstat><d:prop>`)
+				buf.WriteString(`<d:resourcetype><d:collection/><c:calendar/></d:resourcetype>`)
+				buf.WriteString(`<d:displayname>` + xmlEscapeTest(cal.name) + `</d:displayname>`)
+				buf.WriteString(`<c:supported-calendar-component-set><c:comp name="VEVENT"/></c:supported-calendar-component-set>`)
+				buf.WriteString(`</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>`)
+				buf.WriteString(`</d:response>`)
+			}
+			buf.WriteString(`</d:multistatus>`)
+			mu.RUnlock()
 			w.Header().Set("Content-Type", "application/xml; charset=utf-8")
 			w.WriteHeader(http.StatusMultiStatus)
-			_, _ = fmt.Fprint(w, `<?xml version="1.0" encoding="utf-8"?>
-<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
-  <d:response>
-    <d:href>/calendars/home/</d:href>
-    <d:propstat>
-      <d:prop>
-        <d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
-        <d:displayname>Home</d:displayname>
-        <c:supported-calendar-component-set><c:comp name="VEVENT"/></c:supported-calendar-component-set>
-      </d:prop>
-      <d:status>HTTP/1.1 200 OK</d:status>
-    </d:propstat>
-  </d:response>
-</d:multistatus>`)
+			_, _ = w.Write(buf.Bytes())
+		case r.Method == "REPORT":
+			prefix := strings.TrimRight(r.URL.Path, "/") + "/"
+			mu.RLock()
+			var buf bytes.Buffer
+			buf.WriteString(`<?xml version="1.0" encoding="utf-8"?>`)
+			buf.WriteString(`<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">`)
+			for p, ics := range objects {
+				if !strings.HasPrefix(p, prefix) {
+					continue
+				}
+				buf.WriteString(`<d:response>`)
+				buf.WriteString(`<d:href>` + xmlEscapeTest(p) + `</d:href>`)
+				buf.WriteString(`<d:propstat><d:prop>`)
+				buf.WriteString(`<d:getetag>` + xmlEscapeTest(etags[p]) + `</d:getetag>`)
+				buf.WriteString(`<c:calendar-data>` + xmlEscapeTest(ics) + `</c:calendar-data>`)
+				buf.WriteString(`</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>`)
+				buf.WriteString(`</d:response>`)
+			}
+			buf.WriteString(`</d:multistatus>`)
+			mu.RUnlock()
+			w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+			w.WriteHeader(http.StatusMultiStatus)
+			_, _ = w.Write(buf.Bytes())
+		case r.Method == http.MethodGet:
+			mu.RLock()
+			ics, ok := objects[r.URL.Path]
+			etag := etags[r.URL.Path]
+			mu.RUnlock()
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "text/calendar; charset=utf-8")
+			if etag != "" {
+				w.Header().Set("ETag", etag)
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, ics)
+		case r.Method == http.MethodPut:
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			_, existed := objects[r.URL.Path]
+			curETag := etags[r.URL.Path]
+			if strings.TrimSpace(r.Header.Get("If-None-Match")) == "*" && existed {
+				mu.Unlock()
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
+			if ifMatch := strings.TrimSpace(r.Header.Get("If-Match")); ifMatch != "" && ifMatch != "*" && existed && curETag != "" && strings.Trim(ifMatch, `"`) != strings.Trim(curETag, `"`) {
+				mu.Unlock()
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
+			nextETag++
+			newETag := fmt.Sprintf(`"etag-put-%d"`, nextETag)
+			objects[r.URL.Path] = string(body)
+			etags[r.URL.Path] = newETag
+			mu.Unlock()
+			w.Header().Set("ETag", newETag)
+			if existed {
+				w.WriteHeader(http.StatusNoContent)
+			} else {
+				w.WriteHeader(http.StatusCreated)
+			}
+		case r.Method == "MOVE":
+			destHeader := strings.TrimSpace(r.Header.Get("Destination"))
+			destURL, parseErr := url.Parse(destHeader)
+			if parseErr != nil || destURL.Path == "" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			destPath := destURL.Path
+			mu.Lock()
+			srcICS, existed := objects[r.URL.Path]
+			curETag := etags[r.URL.Path]
+			if !existed {
+				mu.Unlock()
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			if ifMatch := strings.TrimSpace(r.Header.Get("If-Match")); ifMatch != "" && ifMatch != "*" && curETag != "" && strings.Trim(ifMatch, `"`) != strings.Trim(curETag, `"`) {
+				mu.Unlock()
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
+			_, destExisted := objects[destPath]
+			if strings.EqualFold(strings.TrimSpace(r.Header.Get("Overwrite")), "F") && destExisted {
+				mu.Unlock()
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
+			nextETag++
+			newETag := fmt.Sprintf(`"etag-move-%d"`, nextETag)
+			objects[destPath] = srcICS
+			etags[destPath] = newETag
+			delete(objects, r.URL.Path)
+			delete(etags, r.URL.Path)
+			mu.Unlock()
+			w.Header().Set("ETag", newETag)
+			if destExisted {
+				w.WriteHeader(http.StatusNoContent)
+			} else {
+				w.WriteHeader(http.StatusCreated)
+			}
+		case r.Method == http.MethodDelete:
+			mu.Lock()
+			if _, existed := objects[r.URL.Path]; existed {
+				curETag := etags[r.URL.Path]
+				if ifMatch := strings.TrimSpace(r.Header.Get("If-Match")); ifMatch != "" && ifMatch != "*" && curETag != "" && strings.Trim(ifMatch, `"`) != strings.Trim(curETag, `"`) {
+					mu.Unlock()
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
+				}
+				delete(objects, r.URL.Path)
+				delete(etags, r.URL.Path)
+				mu.Unlock()
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			normTarget := strings.TrimRight(r.URL.Path, "/") + "/"
+			calIdx := -1
+			for i, cal := range calendars {
+				if strings.TrimRight(cal.path, "/")+"/" == normTarget {
+					calIdx = i
+					break
+				}
+			}
+			if calIdx >= 0 {
+				calendars = append(calendars[:calIdx], calendars[calIdx+1:]...)
+				for p := range objects {
+					if strings.HasPrefix(p, normTarget) {
+						delete(objects, p)
+						delete(etags, p)
+					}
+				}
+				mu.Unlock()
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			mu.Unlock()
+			w.WriteHeader(http.StatusNotFound)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -291,7 +478,7 @@ func TestStreamableHTTPEndToEnd(t *testing.T) {
 		t.Fatalf("unauthenticated /mcp status = %d, want 401", unauthResp.StatusCode)
 	}
 
-	// 3. Connect authenticated Streamable HTTP MCP client and list all 21 tools.
+	// 3. Connect authenticated Streamable HTTP MCP client and list all 26 tools.
 	session := connectMCPClient(t, ts.URL+"/mcp", "test-bearer-token")
 	ctx := context.Background()
 
@@ -299,8 +486,8 @@ func TestStreamableHTTPEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
-	if len(listRes.Tools) != 23 {
-		t.Fatalf("ListTools count = %d, want 23", len(listRes.Tools))
+	if len(listRes.Tools) != 26 {
+		t.Fatalf("ListTools count = %d, want 26", len(listRes.Tools))
 	}
 	toolNames := make(map[string]bool, len(listRes.Tools))
 	for _, tool := range listRes.Tools {
@@ -316,6 +503,7 @@ func TestStreamableHTTPEndToEnd(t *testing.T) {
 		"mail_move_by_filter", "mail_unsubscribe",
 		"calendar_list_calendars", "calendar_list_events", "calendar_get_event",
 		"calendar_create_event", "calendar_update_event", "calendar_delete_event",
+		"calendar_move_event", "calendar_delete_calendar", "calendar_respond_event",
 		"contacts_list_address_books", "contacts_search_contacts", "contacts_get_contact",
 		"contacts_create_contact", "contacts_update_contact", "contacts_delete_contact",
 	} {
@@ -386,8 +574,250 @@ func TestStreamableHTTPEndToEnd(t *testing.T) {
 		if res.IsError {
 			t.Fatalf("calendar_list_calendars IsError: %s", extractText(t, res))
 		}
-		if !strings.Contains(extractText(t, res), "Home") {
-			t.Errorf("expected Home calendar in output: %s", extractText(t, res))
+		txt := extractText(t, res)
+		if !strings.Contains(txt, "Home") || !strings.Contains(txt, "Work") {
+			t.Errorf("expected Home and Work calendars in output: %s", txt)
+		}
+	})
+
+	t.Run("calendar_list_events", func(t *testing.T) {
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name: "calendar_list_events",
+			Arguments: map[string]any{
+				"start":    "2026-12-01",
+				"end":      "2026-12-31",
+				"timezone": "UTC",
+				"limit":    10,
+			},
+		})
+		if err != nil {
+			t.Fatalf("CallTool calendar_list_events: %v", err)
+		}
+		if res.IsError {
+			t.Fatalf("calendar_list_events IsError: %s", extractText(t, res))
+		}
+		var out calendar.ListEventsResult
+		if err := json.Unmarshal([]byte(extractText(t, res)), &out); err != nil {
+			t.Fatalf("unmarshal calendar_list_events: %v", err)
+		}
+		if out.Count != 1 || out.TotalMatched != 1 || out.HasMore || len(out.Events) != 1 {
+			t.Fatalf("unexpected calendar_list_events result: %+v", out)
+		}
+		if out.Events[0].Summary != "Quarterly Planning Invite" || out.Events[0].EventPath != "/calendars/home/invite.ics" {
+			t.Errorf("unexpected event summary: %+v", out.Events[0])
+		}
+	})
+
+	t.Run("calendar_respond_event", func(t *testing.T) {
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name: "calendar_respond_event",
+			Arguments: map[string]any{
+				"event_path": "/calendars/home/invite.ics",
+				"response":   "accepted",
+			},
+		})
+		if err != nil {
+			t.Fatalf("CallTool calendar_respond_event: %v", err)
+		}
+		if res.IsError {
+			t.Fatalf("calendar_respond_event IsError: %s", extractText(t, res))
+		}
+		var out calendar.RespondEventResult
+		if err := json.Unmarshal([]byte(extractText(t, res)), &out); err != nil {
+			t.Fatalf("unmarshal calendar_respond_event: %v", err)
+		}
+		if !out.Updated || out.PartStat != "ACCEPTED" || out.Response != "accepted" || out.AttendeeEmail != "alice@icloud.com" {
+			t.Errorf("unexpected calendar_respond_event result: %+v", out)
+		}
+	})
+
+	t.Run("calendar_move_event dry_run and move", func(t *testing.T) {
+		dryRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name: "calendar_move_event",
+			Arguments: map[string]any{
+				"event_path":                "/calendars/home/invite.ics",
+				"destination_calendar_path": "/calendars/work/",
+				"dry_run":                   true,
+			},
+		})
+		if err != nil {
+			t.Fatalf("CallTool calendar_move_event dry_run: %v", err)
+		}
+		if dryRes.IsError {
+			t.Fatalf("calendar_move_event dry_run IsError: %s", extractText(t, dryRes))
+		}
+		var dryOut calendar.MoveEventResult
+		if err := json.Unmarshal([]byte(extractText(t, dryRes)), &dryOut); err != nil {
+			t.Fatalf("unmarshal calendar_move_event dry_run: %v", err)
+		}
+		if dryOut.Moved || !dryOut.DryRun || dryOut.Method != "dry_run" || dryOut.SourceEventPath != "/calendars/home/invite.ics" || dryOut.DestinationEventPath != "/calendars/work/invite.ics" {
+			t.Errorf("unexpected calendar_move_event dry_run result: %+v", dryOut)
+		}
+
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name: "calendar_move_event",
+			Arguments: map[string]any{
+				"event_path":                "/calendars/home/invite.ics",
+				"destination_calendar_path": "/calendars/work/",
+			},
+		})
+		if err != nil {
+			t.Fatalf("CallTool calendar_move_event: %v", err)
+		}
+		if res.IsError {
+			t.Fatalf("calendar_move_event IsError: %s", extractText(t, res))
+		}
+		var out calendar.MoveEventResult
+		if err := json.Unmarshal([]byte(extractText(t, res)), &out); err != nil {
+			t.Fatalf("unmarshal calendar_move_event: %v", err)
+		}
+		if !out.Moved || out.DryRun || out.Method != "move" || out.SourceEventPath != "/calendars/home/invite.ics" || out.DestinationEventPath != "/calendars/work/invite.ics" {
+			t.Errorf("unexpected calendar_move_event result: %+v", out)
+		}
+	})
+
+	t.Run("calendar_delete_event dry_run", func(t *testing.T) {
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name: "calendar_delete_event",
+			Arguments: map[string]any{
+				"event_path": "/calendars/work/invite.ics",
+				"dry_run":    true,
+			},
+		})
+		if err != nil {
+			t.Fatalf("CallTool calendar_delete_event dry_run: %v", err)
+		}
+		if res.IsError {
+			t.Fatalf("calendar_delete_event dry_run IsError: %s", extractText(t, res))
+		}
+		var out calendar.DeleteEventResult
+		if err := json.Unmarshal([]byte(extractText(t, res)), &out); err != nil {
+			t.Fatalf("unmarshal calendar_delete_event: %v", err)
+		}
+		if out.Deleted || !out.DryRun || out.Action != "delete_event" || out.Summary != "Quarterly Planning Invite" {
+			t.Errorf("unexpected calendar_delete_event dry_run result: %+v", out)
+		}
+	})
+
+	t.Run("calendar_update_event end null preserves duration", func(t *testing.T) {
+		createRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name: "calendar_create_event",
+			Arguments: map[string]any{
+				"calendar_path": "/calendars/home/",
+				"summary":       "All-Day Retreat",
+				"start":         "2026-12-15",
+				"end":           "2026-12-17",
+				"all_day":       true,
+			},
+		})
+		if err != nil {
+			t.Fatalf("CallTool calendar_create_event: %v", err)
+		}
+		if createRes.IsError {
+			t.Fatalf("calendar_create_event IsError: %s", extractText(t, createRes))
+		}
+		var created calendar.EventDetail
+		if err := json.Unmarshal([]byte(extractText(t, createRes)), &created); err != nil {
+			t.Fatalf("unmarshal calendar_create_event: %v", err)
+		}
+		if created.EventPath == "" || !created.AllDay || created.Start != "2026-12-15" || created.End != "2026-12-17" {
+			t.Fatalf("unexpected created all-day event: %+v", created)
+		}
+
+		// Explicitly pass JSON null for "end" alongside a new "start" to verify schema + duration preservation.
+		updateRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name: "calendar_update_event",
+			Arguments: map[string]any{
+				"event_path": created.EventPath,
+				"start":      "2026-12-18",
+				"end":        nil,
+			},
+		})
+		if err != nil {
+			t.Fatalf("CallTool calendar_update_event with end=null: %v", err)
+		}
+		if updateRes.IsError {
+			t.Fatalf("calendar_update_event with end=null IsError: %s", extractText(t, updateRes))
+		}
+		var updated calendar.EventDetail
+		if err := json.Unmarshal([]byte(extractText(t, updateRes)), &updated); err != nil {
+			t.Fatalf("unmarshal calendar_update_event: %v", err)
+		}
+		if !updated.AllDay || updated.Start != "2026-12-18" || updated.End != "2026-12-20" {
+			t.Errorf("expected preserved 2-day all-day duration (2026-12-18 -> 2026-12-20), got: %+v", updated)
+		}
+	})
+
+	t.Run("calendar_delete_calendar", func(t *testing.T) {
+		previewRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name: "calendar_delete_calendar",
+			Arguments: map[string]any{
+				"calendar_path": "/calendars/work/",
+				"dry_run":       true,
+			},
+		})
+		if err != nil {
+			t.Fatalf("CallTool calendar_delete_calendar dry_run: %v", err)
+		}
+		if previewRes.IsError {
+			t.Fatalf("calendar_delete_calendar dry_run IsError: %s", extractText(t, previewRes))
+		}
+		var preview calendar.DeleteCalendarResult
+		if err := json.Unmarshal([]byte(extractText(t, previewRes)), &preview); err != nil {
+			t.Fatalf("unmarshal calendar_delete_calendar dry_run: %v", err)
+		}
+		if preview.Deleted || !preview.DryRun || preview.CalendarPath != "/calendars/work/" || preview.CalendarName != "Work" || preview.ReadOnly {
+			t.Errorf("unexpected calendar_delete_calendar dry_run result: %+v", preview)
+		}
+
+		// Missing confirm_calendar_name must be rejected.
+		missingConfirmRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name: "calendar_delete_calendar",
+			Arguments: map[string]any{
+				"calendar_path": "/calendars/work/",
+				"dry_run":       false,
+			},
+		})
+		if err != nil {
+			t.Fatalf("CallTool calendar_delete_calendar missing confirm protocol error: %v", err)
+		}
+		if !missingConfirmRes.IsError {
+			t.Fatalf("expected calendar_delete_calendar without confirm_calendar_name to fail, got: %s", extractText(t, missingConfirmRes))
+		}
+
+		// Valid confirm_calendar_name deletes the calendar.
+		delRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name: "calendar_delete_calendar",
+			Arguments: map[string]any{
+				"calendar_path":         "/calendars/work/",
+				"confirm_calendar_name": "work",
+				"dry_run":               false,
+			},
+		})
+		if err != nil {
+			t.Fatalf("CallTool calendar_delete_calendar confirm: %v", err)
+		}
+		if delRes.IsError {
+			t.Fatalf("calendar_delete_calendar confirm IsError: %s", extractText(t, delRes))
+		}
+		var delOut calendar.DeleteCalendarResult
+		if err := json.Unmarshal([]byte(extractText(t, delRes)), &delOut); err != nil {
+			t.Fatalf("unmarshal calendar_delete_calendar confirm: %v", err)
+		}
+		if !delOut.Deleted || delOut.DryRun || delOut.CalendarPath != "/calendars/work/" || delOut.CalendarName != "Work" {
+			t.Errorf("unexpected calendar_delete_calendar confirm result: %+v", delOut)
+		}
+
+		listAfterRes, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "calendar_list_calendars", Arguments: map[string]any{}})
+		if err != nil {
+			t.Fatalf("CallTool calendar_list_calendars after delete: %v", err)
+		}
+		if listAfterRes.IsError {
+			t.Fatalf("calendar_list_calendars after delete IsError: %s", extractText(t, listAfterRes))
+		}
+		afterTxt := extractText(t, listAfterRes)
+		if strings.Contains(afterTxt, "Work") || !strings.Contains(afterTxt, "Home") {
+			t.Errorf("expected Work removed and Home remaining after delete, got: %s", afterTxt)
 		}
 	})
 
@@ -420,6 +850,9 @@ func TestSafetyKillSwitches(t *testing.T) {
 		}{
 			{"mail_create_draft", map[string]any{"subject": "hi", "body": "hello"}},
 			{"calendar_create_event", map[string]any{"calendar_path": "/calendars/home/", "summary": "Test", "start": "2026-12-01T10:00:00Z", "end": "2026-12-01T11:00:00Z"}},
+			{"calendar_move_event", map[string]any{"event_path": "/calendars/home/invite.ics", "destination_calendar_path": "/calendars/work/"}},
+			{"calendar_delete_calendar", map[string]any{"calendar_path": "/calendars/work/", "confirm_calendar_name": "Work", "dry_run": false}},
+			{"calendar_respond_event", map[string]any{"event_path": "/calendars/home/invite.ics", "response": "accepted"}},
 			{"contacts_create_contact", map[string]any{"full_name": "Jane Doe"}},
 		} {
 			res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: tc.name, Arguments: tc.args})
@@ -441,6 +874,55 @@ func TestSafetyKillSwitches(t *testing.T) {
 		}
 		if res.IsError {
 			t.Fatalf("expected mail_unsubscribe dry_run allowed in read-only mode, got error: %s", extractText(t, res))
+		}
+
+		// dry_run calendar_delete_event still allowed
+		calDelRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "calendar_delete_event",
+			Arguments: map[string]any{"event_path": "/calendars/home/invite.ics", "dry_run": true},
+		})
+		if err != nil {
+			t.Fatalf("CallTool calendar_delete_event dry_run: %v", err)
+		}
+		if calDelRes.IsError {
+			t.Fatalf("expected calendar_delete_event dry_run allowed in read-only mode, got error: %s", extractText(t, calDelRes))
+		}
+		if txt := extractText(t, calDelRes); !strings.Contains(txt, `"dry_run":true`) || !strings.Contains(txt, `"deleted":false`) {
+			t.Errorf("unexpected calendar_delete_event dry_run output: %s", txt)
+		}
+
+		// dry_run calendar_move_event still allowed
+		calMoveRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name: "calendar_move_event",
+			Arguments: map[string]any{
+				"event_path":                "/calendars/home/invite.ics",
+				"destination_calendar_path": "/calendars/work/",
+				"dry_run":                   true,
+			},
+		})
+		if err != nil {
+			t.Fatalf("CallTool calendar_move_event dry_run: %v", err)
+		}
+		if calMoveRes.IsError {
+			t.Fatalf("expected calendar_move_event dry_run allowed in read-only mode, got error: %s", extractText(t, calMoveRes))
+		}
+		if txt := extractText(t, calMoveRes); !strings.Contains(txt, `"dry_run":true`) || !strings.Contains(txt, `"moved":false`) {
+			t.Errorf("unexpected calendar_move_event dry_run output: %s", txt)
+		}
+
+		// dry_run calendar_delete_calendar still allowed
+		calDelCalRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "calendar_delete_calendar",
+			Arguments: map[string]any{"calendar_path": "/calendars/work/", "dry_run": true},
+		})
+		if err != nil {
+			t.Fatalf("CallTool calendar_delete_calendar dry_run: %v", err)
+		}
+		if calDelCalRes.IsError {
+			t.Fatalf("expected calendar_delete_calendar dry_run allowed in read-only mode, got error: %s", extractText(t, calDelCalRes))
+		}
+		if txt := extractText(t, calDelCalRes); !strings.Contains(txt, `"dry_run":true`) || !strings.Contains(txt, `"deleted":false`) {
+			t.Errorf("unexpected calendar_delete_calendar dry_run output: %s", txt)
 		}
 	})
 
@@ -646,21 +1128,119 @@ func TestToolLoggingTelemetryAndNoPIILeakage(t *testing.T) {
 		t.Fatalf("mail_create_draft: %v", err)
 	}
 
+	// Calendar calls: list with sensitive query, get event, dry_run delete, and blocked RSVP with attendee email.
+	_, err = session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "calendar_list_events",
+		Arguments: map[string]any{
+			"start": "2026-12-01",
+			"end":   "2026-12-31",
+			"query": "secret-calendar-query",
+		},
+	})
+	if err != nil {
+		t.Fatalf("calendar_list_events: %v", err)
+	}
+
+	_, err = session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "calendar_get_event",
+		Arguments: map[string]any{"event_path": "/calendars/home/invite.ics"},
+	})
+	if err != nil {
+		t.Fatalf("calendar_get_event: %v", err)
+	}
+
+	_, err = session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "calendar_delete_event",
+		Arguments: map[string]any{"event_path": "/calendars/home/invite.ics", "dry_run": true},
+	})
+	if err != nil {
+		t.Fatalf("calendar_delete_event dry_run: %v", err)
+	}
+
+	_, err = session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "calendar_respond_event",
+		Arguments: map[string]any{
+			"event_path":     "/calendars/home/invite.ics",
+			"response":       "accepted",
+			"attendee_email": "private-attendee@example.com",
+		},
+	})
+	if err != nil {
+		t.Fatalf("calendar_respond_event: %v", err)
+	}
+
+	_, err = session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "calendar_move_event",
+		Arguments: map[string]any{
+			"event_path":                "/calendars/home/invite.ics",
+			"destination_calendar_path": "/calendars/work/",
+			"dry_run":                   true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("calendar_move_event dry_run: %v", err)
+	}
+
+	_, err = session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "calendar_delete_calendar",
+		Arguments: map[string]any{"calendar_path": "/calendars/work/", "dry_run": true},
+	})
+	if err != nil {
+		t.Fatalf("calendar_delete_calendar dry_run: %v", err)
+	}
+
+	_, err = session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "calendar_delete_calendar",
+		Arguments: map[string]any{
+			"calendar_path":         "/calendars/work/",
+			"confirm_calendar_name": "Secret Calendar Confirm",
+			"dry_run":               false,
+		},
+	})
+	if err != nil {
+		t.Fatalf("calendar_delete_calendar blocked: %v", err)
+	}
+
 	logs := logBuf.String()
+
+	// Verify every mcp tool call log line carries a correlation request_id.
+	toolLogLines := 0
+	for _, line := range strings.Split(logs, "\n") {
+		if strings.Contains(line, `msg="mcp tool call"`) {
+			toolLogLines++
+			if !strings.Contains(line, "request_id=req-") {
+				t.Errorf("mcp tool call log line missing request_id=req-: %s", line)
+			}
+		}
+	}
+	if toolLogLines == 0 {
+		t.Fatalf("expected at least one mcp tool call log line\nfull logs:\n%s", logs)
+	}
 
 	// Verify rich operational telemetry is present.
 	for _, want := range []string{
 		`msg="mcp tool call"`,
+		"request_id=req-",
 		"tool=mail_search_messages",
 		"tool=mail_get_message",
 		"tool=mail_unsubscribe",
 		"tool=mail_create_draft",
+		"tool=calendar_list_events",
+		"tool=calendar_get_event",
+		"tool=calendar_delete_event",
+		"tool=calendar_respond_event",
+		"tool=calendar_move_event",
+		"tool=calendar_delete_calendar",
+		"move_method=dry_run",
 		"outcome=ok",
 		"outcome=blocked",
 		"response_bytes=",
 		"approx_tokens=",
 		"body_chars=",
 		"unsub_method=one_click_post",
+		"warning_count=0",
+		"attendee_count=1",
+		"action=delete_event",
 	} {
 		if !strings.Contains(logs, want) {
 			t.Errorf("expected logs to contain %q\nfull logs:\n%s", want, logs)
@@ -675,11 +1255,88 @@ func TestToolLoggingTelemetryAndNoPIILeakage(t *testing.T) {
 		"secret-search-term",
 		"Private Draft Subject",
 		"Top secret draft body",
+		"Quarterly Planning Invite",
+		"secret-calendar-query",
+		"alice@icloud.com",
+		"boss@example.com",
+		"private-attendee@example.com",
+		"Secret Calendar Confirm",
+		"Work",
 		"test-bearer-token",
 		pass,
 	} {
 		if strings.Contains(logs, forbidden) {
 			t.Errorf("sensitive value %q leaked into logs!\nfull logs:\n%s", forbidden, logs)
 		}
+	}
+}
+
+func TestStatefulSessionToolCallsGetDistinctRequestIDs(t *testing.T) {
+	email := "alice@icloud.com"
+	pass := "app-secret"
+	imapAddr := startTestIMAP(t, email, pass)
+	calTS := startTestCalDAV(t)
+	cardTS := startTestCardDAV(t)
+
+	cfg := config.Config{
+		Email:       email,
+		AppPassword: pass,
+		FromEmail:   email,
+		HTTPAddr:    "127.0.0.1:18420",
+		AuthToken:   "test-bearer-token",
+		Stateless:   false, // Stateful session mode reuses initialize request context in go-sdk.
+		IMAPAddr:    imapAddr,
+		SMTPHost:    "127.0.0.1",
+		SMTPPort:    587,
+		CalDAVURL:   calTS.URL,
+		CardDAVURL:  cardTS.URL,
+		OpTimeout:   10 * time.Second,
+	}
+
+	var logBuf syncBuffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	mailSvc := mail.NewService(cfg, mail.WithIMAPDialFunc(func(_ context.Context, addr string) (*imapclient.Client, error) {
+		return imapclient.DialInsecure(addr, nil)
+	}))
+	handler := NewHTTPHandler(Deps{
+		Config:   cfg,
+		Mail:     mailSvc,
+		Calendar: calendar.NewService(cfg, calendar.WithLogger(logger)),
+		Contacts: contacts.NewService(cfg),
+		Logger:   logger,
+	})
+	ts := httptest.NewServer(handler)
+	t.Cleanup(ts.Close)
+
+	session := connectMCPClient(t, ts.URL+"/mcp", "test-bearer-token")
+	ctx := context.Background()
+
+	for i := 0; i < 2; i++ {
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "calendar_list_calendars",
+			Arguments: map[string]any{},
+		})
+		if err != nil || res.IsError {
+			t.Fatalf("call %d calendar_list_calendars failed: err=%v res=%+v", i, err, res)
+		}
+	}
+
+	var ids []string
+	for _, line := range strings.Split(logBuf.String(), "\n") {
+		if !strings.Contains(line, `msg="mcp tool call"`) {
+			continue
+		}
+		for _, tok := range strings.Fields(line) {
+			if strings.HasPrefix(tok, "request_id=") {
+				ids = append(ids, strings.TrimPrefix(tok, "request_id="))
+			}
+		}
+	}
+	if len(ids) != 2 {
+		t.Fatalf("expected 2 tool call request_ids, got %d (%v)\nlogs:\n%s", len(ids), ids, logBuf.String())
+	}
+	if ids[0] == "" || ids[1] == "" || ids[0] == ids[1] {
+		t.Errorf("expected distinct per-call request_ids in stateful mode, got %v", ids)
 	}
 }
