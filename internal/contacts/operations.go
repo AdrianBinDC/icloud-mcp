@@ -129,7 +129,7 @@ func (s *Service) SearchContacts(ctx context.Context, req SearchContactsRequest)
 				if !matchesContactQuery(obj.Card, req.Query) {
 					continue
 				}
-				results = append(results, cardToSummary(obj.Path, obj.Card))
+				results = append(results, cardToSummary(obj.Path, obj.ETag, bookPath, obj.Card))
 			}
 		}
 
@@ -173,7 +173,7 @@ func (s *Service) GetContact(ctx context.Context, req GetContactRequest) (*Conta
 			if p == "" {
 				p = contactPath
 			}
-			return cardToDetail(p, obj.ETag, obj.Card), nil
+			return cardToDetail(p, obj.ETag, "", obj.Card), nil
 		}
 
 		bookPaths, err := targetAddressBookPaths(rctx, sess, req.AddressBookPath)
@@ -190,7 +190,7 @@ func (s *Service) GetContact(ctx context.Context, req GetContactRequest) (*Conta
 			}
 			for _, obj := range objs {
 				if strings.EqualFold(strings.TrimSpace(obj.Card.Value(vcard.FieldUID)), uid) {
-					return cardToDetail(obj.Path, obj.ETag, obj.Card), nil
+					return cardToDetail(obj.Path, obj.ETag, bookPath, obj.Card), nil
 				}
 			}
 		}
@@ -203,17 +203,11 @@ func (s *Service) CreateContact(ctx context.Context, req CreateContactRequest) (
 	if s.cfg.ReadOnly {
 		return nil, ErrReadOnly
 	}
-	if strings.TrimSpace(req.FullName) == "" &&
-		strings.TrimSpace(req.GivenName) == "" &&
-		strings.TrimSpace(req.FamilyName) == "" &&
-		strings.TrimSpace(req.Organization) == "" &&
-		firstLabeledValue(req.Emails) == "" &&
-		firstLabeledValue(req.Phones) == "" {
-		return nil, fmt.Errorf("contacts: at least one of full_name, given_name, family_name, organization, emails, or phones is required")
-	}
-
 	uid := uuid.NewString()
-	card := buildNewVCard(uid, req, time.Now().UTC())
+	card, err := buildNewVCard(uid, req, time.Now().UTC())
+	if err != nil {
+		return nil, err
+	}
 
 	return withSession(ctx, s, func(rctx context.Context, sess *cardDAVSession) (*ContactDetail, error) {
 		bookPath := strings.TrimSpace(req.AddressBookPath)
@@ -249,7 +243,7 @@ func (s *Service) CreateContact(ctx context.Context, req CreateContactRequest) (
 				contactPath = saved.Path
 			}
 		}
-		return cardToDetail(contactPath, etag, card), nil
+		return cardToDetail(contactPath, etag, bookPath, card), nil
 	})
 }
 
@@ -272,7 +266,9 @@ func (s *Service) UpdateContact(ctx context.Context, req UpdateContactRequest) (
 			existing.Card = make(vcard.Card)
 		}
 
-		patchVCard(existing.Card, req, time.Now().UTC())
+		if err := patchVCard(existing.Card, req, time.Now().UTC()); err != nil {
+			return nil, err
+		}
 
 		saved, err := sess.client.PutAddressObject(rctx, contactPath, existing.Card, nil)
 		if err != nil {
@@ -283,7 +279,7 @@ func (s *Service) UpdateContact(ctx context.Context, req UpdateContactRequest) (
 		if saved != nil && saved.ETag != "" {
 			etag = saved.ETag
 		}
-		return cardToDetail(contactPath, etag, existing.Card), nil
+		return cardToDetail(contactPath, etag, "", existing.Card), nil
 	})
 }
 

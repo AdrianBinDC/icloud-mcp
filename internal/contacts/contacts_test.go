@@ -929,3 +929,260 @@ func TestETagAndErrorKindHelpers(t *testing.T) {
 		}
 	}
 }
+
+func TestVCard30OrphanLabelPruningAndModernIOSPreservation(t *testing.T) {
+	pod := newMockPodServer(t, nil)
+	contactPath := testBookPath + "ios18.vcf"
+	const photoB64 = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8U"
+
+	pod.seedCard(contactPath, strings.Join([]string{
+		"BEGIN:VCARD",
+		"VERSION:3.0",
+		"PRODID:-//Apple Inc.//iOS 18.0//EN",
+		"UID:ios18-uid-001",
+		"N:Lovelace;Ada;;;",
+		"FN:Ada Lovelace",
+		"item1.EMAIL;TYPE=INTERNET:old@research.example",
+		"item1.X-ABLabel:OldEmailLabel",
+		"item2.ADR;TYPE=WORK:;;100 Main;Cupertino;CA;95014;USA",
+		"item2.X-ABLabel:OldOffice",
+		"item2.X-ABADR:us",
+		"item3.TEL;TYPE=CELL:+1-555-000-1111",
+		"item3.X-ABLabel:KeepThisPhoneLabel",
+		"PHOTO;ENCODING=b;TYPE=JPEG:" + photoB64,
+		"X-SHARED-PHOTO-DISPLAY-PREF:ALWAYS_ASK",
+		"X-SOCIALPROFILE;TYPE=twitter:http://twitter.com/ada",
+		"IMPP;X-SERVICE-TYPE=iMessage:mailto:ada@icloud.com",
+		"X-ABRELATEDNAMES;TYPE=pref:Lord Byron",
+		"X-ABDATE:1835-07-08",
+		"X-PRONOUNS:she/her",
+		"X-ABUID:IOS18-CUSTOM-999",
+		"CATEGORIES:Founders,VIP",
+		"END:VCARD",
+	}, "\r\n")+"\r\n")
+
+	disc := newMockDiscoveryServer(t, pod.server.URL)
+	svc := NewService(testConfig(disc.server.URL, false))
+	ctx := context.Background()
+
+	// Replace emails and addresses (leaving phones untouched).
+	updated, err := svc.UpdateContact(ctx, UpdateContactRequest{
+		ContactPath: contactPath,
+		Emails: []LabeledValue{
+			{Type: "work", Label: "NewLab", Value: "ada@newlab.example"},
+		},
+		Addresses: []PostalAddress{}, // clear addresses
+	})
+	if err != nil {
+		t.Fatalf("UpdateContact failed: %v", err)
+	}
+	if len(updated.Emails) != 1 || updated.Emails[0].Label != "NewLab" {
+		t.Fatalf("expected updated email with NewLab, got %+v", updated.Emails)
+	}
+	if len(updated.Phones) != 1 || updated.Phones[0].Label != "KeepThisPhoneLabel" {
+		t.Fatalf("expected untouched phone label preserved, got %+v", updated.Phones)
+	}
+	if len(updated.Addresses) != 0 {
+		t.Fatalf("expected cleared addresses, got %+v", updated.Addresses)
+	}
+
+	raw, ok := pod.rawCard(contactPath)
+	if !ok {
+		t.Fatal("updated contact missing")
+	}
+
+	// Orphaned labels/X-ABADR from replaced email and cleared address must be pruned.
+	for _, mustNotContain := range []string{"OldEmailLabel", "OldOffice", "X-ABADR:us"} {
+		if strings.Contains(raw, mustNotContain) {
+			t.Errorf("expected orphaned property %q to be pruned:\n%s", mustNotContain, raw)
+		}
+	}
+
+	// Untouched phone label and every modern iOS/iCloud property must survive intact.
+	for _, mustKeep := range []string{
+		"UID:ios18-uid-001",
+		"KeepThisPhoneLabel",
+		"NewLab",
+		"PHOTO;ENCODING=b;TYPE=JPEG:" + photoB64,
+		"X-SHARED-PHOTO-DISPLAY-PREF:ALWAYS_ASK",
+		"X-SOCIALPROFILE;TYPE=twitter:http://twitter.com/ada",
+		"IMPP;X-SERVICE-TYPE=iMessage:mailto:ada@icloud.com",
+		"X-ABRELATEDNAMES;TYPE=pref:Lord Byron",
+		"X-ABDATE:1835-07-08",
+		"X-PRONOUNS:she/her",
+		"X-ABUID:IOS18-CUSTOM-999",
+		"CATEGORIES:Founders\\,VIP",
+	} {
+		if !strings.Contains(raw, mustKeep) {
+			t.Errorf("expected modern iOS property %q to survive update:\n%s", mustKeep, raw)
+		}
+	}
+}
+
+func TestVCard30EscapingBirthdayTypesAndOrgOnly(t *testing.T) {
+	pod := newMockPodServer(t, nil)
+	disc := newMockDiscoveryServer(t, pod.server.URL)
+	svc := NewService(testConfig(disc.server.URL, false))
+	ctx := context.Background()
+
+	// 1. Create with yearless birthday, mobile phone, comma-separated type, semicolon in street & note.
+	created, err := svc.CreateContact(ctx, CreateContactRequest{
+		GivenName:  "Ada; Marie",
+		FamilyName: "Byron",
+		Emails: []LabeledValue{
+			{Type: "internet,work", Value: "ada@example.com"},
+		},
+		Phones: []LabeledValue{
+			{Type: "mobile", Value: "+1 555 234 5678"},
+			{Type: "work,fax", Value: "+1 555 000 9999"},
+		},
+		Addresses: []PostalAddress{
+			{Type: "work", Street: "100 Main; Suite 4", City: "Cupertino", Region: "CA", PostalCode: "95014", Country: "USA"},
+		},
+		Birthday: "--12-10",
+		Note:     "Line 1; semicolon\nLine 2, comma",
+	})
+	if err != nil {
+		t.Fatalf("CreateContact failed: %v", err)
+	}
+	if created.Birthday != "--12-10" {
+		t.Errorf("created.Birthday = %q, want --12-10", created.Birthday)
+	}
+	if created.Phones[0].Type != "cell" {
+		t.Errorf("mobile phone should normalize to 'cell', got %q", created.Phones[0].Type)
+	}
+	if len(created.Addresses) != 1 || created.Addresses[0].City != "Cupertino" || created.Addresses[0].Country != "USA" {
+		t.Errorf("semicolon in street must not shift ADR columns: %+v", created.Addresses)
+	}
+
+	raw, _ := pod.rawCard(created.ContactPath)
+	if !strings.Contains(raw, "X-APPLE-OMIT-YEAR=1604") || !strings.Contains(raw, "1604-12-10") {
+		t.Errorf("expected Apple yearless birthday encoding, got:\n%s", raw)
+	}
+	if strings.Contains(raw, "TYPE=MOBILE") {
+		t.Errorf("should emit TYPE=CELL instead of TYPE=MOBILE:\n%s", raw)
+	}
+	if strings.Count(raw, "TYPE=INTERNET") != 1 {
+		t.Errorf("should not duplicate TYPE=INTERNET on email:\n%s", raw)
+	}
+
+	// 2. Round-trip an iCloud card containing RFC 2426 "\;" in NOTE across 2 updates without "\\" doubling.
+	semiPath := testBookPath + "semi.vcf"
+	pod.seedCard(semiPath, "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:semi-1\r\nN:Semi;Test;;;\r\nFN:Test Semi\r\nNOTE:First\\; Second\r\nEND:VCARD\r\n")
+	for i := 0; i < 2; i++ {
+		u, uErr := svc.UpdateContact(ctx, UpdateContactRequest{
+			ContactPath: semiPath,
+			Title:       strPtr(fmt.Sprintf("Pass %d", i+1)),
+		})
+		if uErr != nil {
+			t.Fatalf("UpdateContact pass %d failed: %v", i+1, uErr)
+		}
+		if u.Note != "First; Second" {
+			t.Fatalf("pass %d: Note = %q, want %q", i+1, u.Note, "First; Second")
+		}
+		semiRaw, _ := pod.rawCard(semiPath)
+		if strings.Contains(semiRaw, `\\;`) {
+			t.Fatalf("pass %d: raw vCard doubled backslashes before semicolon:\n%s", i+1, semiRaw)
+		}
+	}
+
+	// 3. Invalid birthday fails with ErrValidation and does NOT echo raw input (zero-PII).
+	_, err = svc.CreateContact(ctx, CreateContactRequest{
+		FullName: "Bad Bday",
+		Birthday: "December 10, 1815",
+	})
+	if !errors.Is(err, ErrValidation) {
+		t.Fatalf("expected ErrValidation for bad birthday, got %v", err)
+	}
+	if strings.Contains(err.Error(), "December 10") {
+		t.Errorf("validation error must not echo raw birthday input: %v", err)
+	}
+
+	// 4. Org-only contact sets X-ABSHOWAS:COMPANY and updates FN when Organization changes.
+	orgCard, err := svc.CreateContact(ctx, CreateContactRequest{
+		Organization: "Widgets LLC",
+	})
+	if err != nil {
+		t.Fatalf("CreateContact(org-only): %v", err)
+	}
+	orgRaw, _ := pod.rawCard(orgCard.ContactPath)
+	if !strings.Contains(orgRaw, "X-ABSHOWAS:COMPANY") {
+		t.Errorf("expected X-ABSHOWAS:COMPANY on org-only card:\n%s", orgRaw)
+	}
+	orgUpdated, err := svc.UpdateContact(ctx, UpdateContactRequest{
+		ContactPath:  orgCard.ContactPath,
+		Organization: strPtr("Widgets Global"),
+	})
+	if err != nil {
+		t.Fatalf("UpdateContact(org-only): %v", err)
+	}
+	if orgUpdated.FullName != "Widgets Global" {
+		t.Errorf("org-only FullName = %q, want %q", orgUpdated.FullName, "Widgets Global")
+	}
+}
+
+func TestValidationAndExpandedMultiTokenSearch(t *testing.T) {
+	// Path safety validation.
+	for _, bad := range []string{"", "relative.vcf", testBookPath, "/a/../b.vcf", "https://evil.test/a.vcf", "/a/b.vcf?x=1"} {
+		if _, err := validateDAVResourcePath(bad); !errors.Is(err, ErrValidation) {
+			t.Errorf("validateDAVResourcePath(%q) = %v, want ErrValidation", bad, err)
+		}
+	}
+
+	// No-op update and blank replacement slice elements rejected.
+	if err := validateUpdateRequest(UpdateContactRequest{ContactPath: testBookPath + "a.vcf"}); !errors.Is(err, ErrValidation) {
+		t.Errorf("empty UpdateContactRequest = %v, want ErrValidation", err)
+	}
+	if err := validateUpdateRequest(UpdateContactRequest{
+		ContactPath: testBookPath + "a.vcf",
+		Emails:      []LabeledValue{{Type: "work", Value: ""}},
+	}); !errors.Is(err, ErrValidation) {
+		t.Errorf("blank email item = %v, want ErrValidation", err)
+	}
+	// Explicit empty slice [] is valid (intentional clear).
+	if err := validateUpdateRequest(UpdateContactRequest{
+		ContactPath: testBookPath + "a.vcf",
+		Emails:      []LabeledValue{},
+	}); err != nil {
+		t.Errorf("empty slice clear should be valid, got %v", err)
+	}
+
+	// Group card detection.
+	groupCard, _ := vcard.NewDecoder(strings.NewReader("BEGIN:VCARD\r\nVERSION:3.0\r\nUID:grp-1\r\nFN:Family\r\nX-ADDRESSBOOKSERVER-KIND:group\r\nEND:VCARD\r\n")).Decode()
+	if !isGroupCard(groupCard) {
+		t.Error("expected X-ADDRESSBOOKSERVER-KIND:group to be detected as group card")
+	}
+
+	// Multi-token cross-field & expanded field matching.
+	card, _ := vcard.NewDecoder(strings.NewReader(strings.Join([]string{
+		"BEGIN:VCARD",
+		"VERSION:3.0",
+		"UID:search-1",
+		"N:Byron;Ada;;;",
+		"FN:Ada Byron",
+		"ORG:Analytical Engines",
+		"TITLE:Chief Architect",
+		"ADR;TYPE=WORK:;;100 Main St;Cupertino;CA;95014;USA",
+		"URL:https://github.com/adabyron",
+		"CATEGORIES:Founders,Engineering",
+		"TEL;TYPE=CELL:+1 (555) 234-5678",
+		"END:VCARD",
+	}, "\r\n") + "\r\n")).Decode()
+
+	for _, q := range []string{
+		"Chief Architect",
+		"Cupertino",
+		"github.com/adabyron",
+		"Founders",
+		"Ada Cupertino",
+		"Byron Architect",
+		"Ada 5552345678",
+	} {
+		if !matchesContactQuery(card, q) {
+			t.Errorf("expected matchesContactQuery(%q) = true", q)
+		}
+	}
+	if matchesContactQuery(card, "Ada Nonexistent") {
+		t.Error("expected matchesContactQuery('Ada Nonexistent') = false")
+	}
+}
