@@ -65,7 +65,7 @@ You should see all four protocols pass:
 ```bash
 docker compose up -d
 curl -s http://127.0.0.1:18420/healthz
-# {"status":"ok","version":"0.1.0"}
+# {"status":"ok","version":"0.2.0"}
 ```
 
 ---

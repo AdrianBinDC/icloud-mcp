@@ -18,13 +18,16 @@ import (
 )
 
 const (
-	ServerName    = "icloud-mcp"
-	ServerVersion = "0.1.0"
+	ServerName = "icloud-mcp"
 
 	// largeResponseWarnBytes triggers a warning log (~8k tokens) so context-heavy
 	// responses are immediately visible in server logs.
 	largeResponseWarnBytes = 32 * 1024
 )
+
+// ServerVersion is the reported MCP server and /healthz version. It is a var (not const)
+// so release builds can optionally override it via -ldflags "-X .../mcpserver.ServerVersion=...".
+var ServerVersion = "0.2.0"
 
 var (
 	errReadOnlyBlocked     = errors.New("operation blocked: ICLOUD_READ_ONLY is enabled")
