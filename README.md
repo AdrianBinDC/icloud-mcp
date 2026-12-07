@@ -10,7 +10,7 @@
 
 - **📬 Smarter Mail & One-Click Unsubscribe** — Built-in newsletter detection (`List-Unsubscribe` / `List-ID`) lets agents triage your inbox in a single call and automatically unsubscribe via **RFC 8058 One-Click `POST`** (with SSRF protection) or **RFC 2369 `mailto:`** — no browser needed.
 - **📅 Real Recurring Calendar Support** — Expands RFC 5545 `RRULE`, `EXDATE`, `RECURRENCE-ID`, and `TZID` occurrences into concrete dates so *"what's on my calendar today?"* actually works, with single-instance edits/cancellations, cross-calendar moves, RSVP responses, ETag locking, and preserved Apple `X-*` properties.
-- **📇 Lossless vCard 3.0 Contacts** — Fast case-insensitive & phone-digit-normalized search, plus non-destructive updates that never wipe contact `PHOTO`s or Apple `X-ABLabel` fields.
+- **📇 Lossless vCard 3.0 Contacts** — Fast multi-token & phone-digit-normalized search with pagination and Apple group filtering, non-destructive updates preserving `PHOTO`s and Apple `X-AB*` fields, ETag locking, `dry_run` previews, and explicit `confirm_name` deletion guards.
 - **🔒 Built for Autonomous Agents** — Keeps your Apple App-Specific Password locked inside a hardened, read-only, non-root `distroless` container (`~14 MB`), while clients only see a revocable `MCP_AUTH_TOKEN` Bearer token. Includes server-side `ICLOUD_READ_ONLY` and `ICLOUD_DISABLE_SEND` kill-switches.
 - **🩺 Zero-Guesswork Diagnostics** — Run `icloud-mcp --check` to test IMAP, SMTP STARTTLS, CalDAV pod discovery, and CardDAV in 2 seconds before hooking up a client.
 
@@ -192,9 +192,6 @@ go test -race -count=1 ./...
 ```bash
 go test -tags=live -v ./cmd/icloud-mcp -run TestLiveSmoke
 ```
-
-### Live Agent Shakedown (Contacts)
-For end-to-end live verification against iCloud CardDAV with a running MCP client (e.g., Hermes Agent) and Docker telemetry/privacy auditing, see [docs/CONTACTS_SHAKEDOWN.md](docs/CONTACTS_SHAKEDOWN.md).
 
 <details>
 <summary><strong>Alternative: Run Bare-Metal via <code>systemd --user</code> (click to expand)</strong></summary>
