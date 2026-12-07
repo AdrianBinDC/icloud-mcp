@@ -27,7 +27,7 @@ const (
 
 // ServerVersion is the reported MCP server and /healthz version. It is a var (not const)
 // so release builds can optionally override it via -ldflags "-X .../mcpserver.ServerVersion=...".
-var ServerVersion = "0.2.0" // x-release-please-version
+var ServerVersion = "0.3.0" // x-release-please-version
 
 var (
 	errReadOnlyBlocked     = errors.New("operation blocked: ICLOUD_READ_ONLY is enabled")
