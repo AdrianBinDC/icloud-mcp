@@ -32,14 +32,11 @@ curl -s http://127.0.0.1:${MCP_PORT:-18420}/healthz
 Refresh Hermes Agent so it picks up the updated tool schemas (new pagination, `include_groups`, `etag`, `dry_run`, `uid`, and `confirm_name` parameters):
 
 ```bash
-# Outside Hermes (optional CLI check)
+# Verify the live server advertises all 26 updated tools
 hermes mcp test icloud
-```
 
-Inside your open **Hermes Agent** session, run:
-
-```text
-/reload-mcp
+# Restart the Hermes messaging gateway so it reloads tool schemas (or start a fresh CLI session)
+hermes gateway restart
 ```
 
 In **Terminal 2**, open a live telemetry stream and keep it visible while Hermes executes Phases 1–5:
@@ -130,7 +127,7 @@ Paste this system briefing into Hermes Agent before starting Phase 1 (or hand He
 >    - `addresses`: `[{"type": "work", "label": "Engine Room", "street": "10 Babbage Way", "city": "London", "region": "LDN", "postal_code": "SW1A 1AA", "country": "UK"}]`
 >    - `urls`: `["https://gauntlet-canary.example.invalid/ada"]`
 >    - `note`: `"Line 1; semicolon check; alpha-gauntlet-token"`
->    Save `A_PATH`, `A_UID`, and `A_ETAG_1`. Verify `full_name == "[GAUNTLET] Ada Lovelace-Test"`, `birthday == "--12-10"`, non-empty `etag`, `has_photo == false`, `is_group == false`, and the mobile phone normalized to `type: "cell"`.
+>    Save `A_PATH`, `A_UID`, and `A_ETAG_1`. Verify `full_name == "[GAUNTLET] Ada Lovelace-Test"`, `birthday == "--12-10"`, non-empty `etag`, `has_photo` false/omitted, `is_group` false/omitted, and the mobile phone normalized to `type: "cell"`.
 > 2. Create **Contact B (Company-Only)** using `contacts_create_contact` with ONLY:
 >    - `address_book_path`: `<BOOK_PATH>`
 >    - `organization`: `"[GAUNTLET] Babbage Foundry Co."`
@@ -203,7 +200,9 @@ Paste this system briefing into Hermes Agent before starting Phase 1 (or hand He
 
 **Expected tool behavior:**
 - All 7 negative calls fail cleanly with the exact guardrail error and mutate **nothing** on iCloud.
+- *(Note: `error_kind` is emitted in Docker server logs; the MCP client receives concise plain-text error messages.)*
 - *(Note: `contacts_delete_contact` also enforces `ErrGroupProtected` / `error_kind=group_protected` against Apple Contacts group cards; do not test deletion on real user group cards.)*
+- *(Hermes pacing tip: Hermes's MCP gateway circuit breaker counts consecutive error responses—even expected negative-test errors—and may briefly pause the server for ~30–60s if all 7 negative calls run back-to-back. Interleave a read call like `contacts_get_contact` every 2–3 negative tests, or wait for the cooldown if it trips.)*
 
 **What to watch in Docker logs (Terminal 2):**
 - Exact `error_kind` sequence across the 7 calls:
@@ -211,10 +210,10 @@ Paste this system briefing into Hermes Agent before starting Phase 1 (or hand He
   2. `error_kind=validation` (`duration_ms < 5`)
   3. `error_kind=validation` (`duration_ms < 5`, raw `"2026-02-30"` omitted from error text)
   4. `error_kind=validation` (`duration_ms < 5`)
-  5. `error_kind=confirmation_required`
+  5. `error_kind=confirmation_required` (`duration_ms < 5` — fast-fails before any network fetch)
   6. `error_kind=confirmation_required`
   7. `error_kind=validation` (`duration_ms < 5`)
-- Notice that local validation guards short-circuit in milliseconds with **zero** CardDAV network traffic.
+- Notice that local validation and missing-`confirm_name` guards short-circuit in milliseconds with **zero** CardDAV network traffic.
 
 ---
 
@@ -223,7 +222,7 @@ Paste this system briefing into Hermes Agent before starting Phase 1 (or hand He
 **Prompt to paste to Hermes:**
 
 > Run **Phase 5 (Explicitly Authorized Safe Delete & Zero-Residue Cleanup)** — you are explicitly authorized to delete ONLY the two `[GAUNTLET]` test contacts created in Phase 2 (`A_PATH` and `B_UID`):
-> 1. **`dry_run` delete preview on Contact A:** Call `contacts_delete_contact` with `contact_path: "<A_PATH>"`, `dry_run: true`. Verify `deleted: false`, `dry_run: true`, `full_name: "[GAUNTLET] Ada Lovelace-Test"`, `etag: "<A_ETAG_3>"`, `is_group: false`.
+> 1. **`dry_run` delete preview on Contact A:** Call `contacts_delete_contact` with `contact_path: "<A_PATH>"`, `dry_run: true`. Verify `deleted: false`, `dry_run: true`, `full_name: "[GAUNTLET] Ada Lovelace-Test"`, `etag: "<A_ETAG_3>"`, `is_group` false/omitted.
 > 2. **Stale ETag delete block (`conflict`):** Call `contacts_delete_contact` with `contact_path: "<A_PATH>"`, `etag: "<A_ETAG_1>"` (stale!), `confirm_name: "[GAUNTLET] Ada Lovelace-Test"`. Expect a `conflict` error.
 > 3. **Authorized delete of Contact A by `contact_path`:** Call `contacts_delete_contact` with `contact_path: "<A_PATH>"`, `etag: "<A_ETAG_3>"`, `confirm_name: "[GAUNTLET] Ada Lovelace-Test"`. Verify `deleted: true`.
 > 4. **Authorized delete of Contact B by `uid`:** Call `contacts_delete_contact` with `uid: "<B_UID>"`, `address_book_path: "<BOOK_PATH>"`, `etag: "<B_ETAG_2>"`, `confirm_name: "[GAUNTLET] Babbage Foundry & Steam"`. Verify `deleted: true`.

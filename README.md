@@ -95,11 +95,11 @@ hermes mcp add icloud --url http://127.0.0.1:18420/mcp --auth header
 
 Hermes stores the Bearer token in `~/.hermes/.env` as `MCP_ICLOUD_API_KEY` and writes the `${MCP_ICLOUD_API_KEY}` template into `~/.hermes/config.yaml`.
 
-Verify & reload:
+Verify & refresh Hermes:
 ```bash
 hermes mcp test icloud
+hermes gateway restart   # if running the Hermes messaging gateway so it picks up updated tool schemas
 ```
-*(In an already-open Hermes session, run `/reload-mcp` to pick up all 26 tools immediately.)*
 
 ### Any Streamable HTTP MCP Client (JSON)
 ```json
