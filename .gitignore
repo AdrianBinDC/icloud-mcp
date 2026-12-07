@@ -14,3 +14,6 @@ coverage.txt
 .DS_Store
 .idea/
 .vscode/
+
+# Local live shakedown / agent run notes (may contain account-specific output)
+docs/CONTACTS_SHAKEDOWN.md

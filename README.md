@@ -10,7 +10,7 @@
 
 - **📬 Smarter Mail & One-Click Unsubscribe** — Built-in newsletter detection (`List-Unsubscribe` / `List-ID`) lets agents triage your inbox in a single call and automatically unsubscribe via **RFC 8058 One-Click `POST`** (with SSRF protection) or **RFC 2369 `mailto:`** — no browser needed.
 - **📅 Real Recurring Calendar Support** — Expands RFC 5545 `RRULE`, `EXDATE`, `RECURRENCE-ID`, and `TZID` occurrences into concrete dates so *"what's on my calendar today?"* actually works, with single-instance edits/cancellations, cross-calendar moves, RSVP responses, ETag locking, and preserved Apple `X-*` properties.
-- **📇 Lossless vCard 3.0 Contacts** — Fast case-insensitive & phone-digit-normalized search, plus non-destructive updates that never wipe contact `PHOTO`s or Apple `X-ABLabel` fields.
+- **📇 Lossless vCard 3.0 Contacts** — Fast multi-token & phone-digit-normalized search with pagination and Apple group filtering, non-destructive updates preserving `PHOTO`s and Apple `X-AB*` fields, ETag locking, `dry_run` previews, and explicit `confirm_name` deletion guards.
 - **🔒 Built for Autonomous Agents** — Keeps your Apple App-Specific Password locked inside a hardened, read-only, non-root `distroless` container (`~14 MB`), while clients only see a revocable `MCP_AUTH_TOKEN` Bearer token. Includes server-side `ICLOUD_READ_ONLY` and `ICLOUD_DISABLE_SEND` kill-switches.
 - **🩺 Zero-Guesswork Diagnostics** — Run `icloud-mcp --check` to test IMAP, SMTP STARTTLS, CalDAV pod discovery, and CardDAV in 2 seconds before hooking up a client.
 
@@ -95,11 +95,11 @@ hermes mcp add icloud --url http://127.0.0.1:18420/mcp --auth header
 
 Hermes stores the Bearer token in `~/.hermes/.env` as `MCP_ICLOUD_API_KEY` and writes the `${MCP_ICLOUD_API_KEY}` template into `~/.hermes/config.yaml`.
 
-Verify & reload:
+Verify & refresh Hermes:
 ```bash
 hermes mcp test icloud
+hermes gateway restart   # if running the Hermes messaging gateway so it picks up updated tool schemas
 ```
-*(In an already-open Hermes session, run `/reload-mcp` to pick up all 26 tools immediately.)*
 
 ### Any Streamable HTTP MCP Client (JSON)
 ```json
@@ -170,12 +170,12 @@ hermes mcp test icloud
 ### 📇 Contacts (6 Tools)
 | Tool | Mode | What it does |
 |---|---|---|
-| `contacts_list_address_books` | Read | Discover CardDAV address books |
-| `contacts_search_contacts` | Read | Case-insensitive and phone-digits-normalized contact search |
-| `contacts_get_contact` | Read | Fetch full vCard details by `contact_path` or `uid` |
-| `contacts_create_contact` | Write | Create a valid vCard 3.0 contact (`VERSION:3.0`, `UID`, `FN`, `N`) |
-| `contacts_update_contact` | Write | Non-destructive patch preserving `PHOTO`, `UID`, and Apple `X-AB*` fields |
-| `contacts_delete_contact` | Write | Delete a contact `.vcf` object via CardDAV |
+| `contacts_list_address_books` | Read | Discover CardDAV address books sorted deterministically by name then path |
+| `contacts_search_contacts` | Read | Multi-token search across `FN`/`N`/`EMAIL`/`TEL`/`ORG`/`TITLE`/`NICKNAME`/`NOTE`/`ADR`/`URL`/`CATEGORIES`/`X-ABLABEL` + phone-digit normalization, with `limit`/`offset`/`total_matched`/`has_more`/`next_offset` pagination, default Apple group-card filtering (`include_groups`), scoped props (`AllProp` fallback), and partial-failure `warnings` |
+| `contacts_get_contact` | Read | Fetch full vCard details (including yearless `--MM-DD` birthdays, `etag`, `address_book_path`, `is_group`, `has_photo`) by `contact_path` or `uid` (server-side `PropFilter` with case-insensitive fallback) |
+| `contacts_create_contact` | Write | Create a vCard 3.0 contact (`If-None-Match: *`) in a writable address book with `YYYY-MM-DD`/`--MM-DD` birthday validation (`X-APPLE-OMIT-YEAR=1604`), `mobile` → `CELL` normalization, and `X-ABSHOWAS:COMPANY` for org-only cards |
+| `contacts_update_contact` | Write* | Non-destructive patch with `dry_run` (*read-only safe*), ETag `If-Match` locking, preserved `PHOTO`/Apple `X-*` fields, orphaned `X-ABLABEL`/`X-ABADR` pruning, `\;` escape hygiene, org-only `FN` sync, and no-op / blank-item guards |
+| `contacts_delete_contact` | Write* | Delete by `contact_path` or `uid` with `dry_run` (*read-only safe*), explicit `confirm_name` guard, ETag `If-Match` locking, collection-path rejection, and Apple group-card protection |
 
 ---
 

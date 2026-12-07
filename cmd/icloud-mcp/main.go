@@ -51,7 +51,7 @@ func main() {
 
 	mailSvc := mail.NewService(cfg)
 	calSvc := calendar.NewService(cfg, calendar.WithLogger(logger))
-	cardSvc := contacts.NewService(cfg)
+	cardSvc := contacts.NewService(cfg, contacts.WithLogger(logger))
 
 	if *checkFlag {
 		if err := runCheck(context.Background(), os.Stdout, cfg, mailSvc, calSvc, cardSvc); err != nil {

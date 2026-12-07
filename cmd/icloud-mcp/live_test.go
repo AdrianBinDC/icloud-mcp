@@ -116,6 +116,27 @@ func TestLiveSmoke(t *testing.T) {
 		}
 		t.Logf("pod=%s found %d address books", svc.PodHost(), len(books))
 	})
+
+	t.Run("Contacts CardDAV SearchContacts", func(t *testing.T) {
+		svc := contacts.NewService(cfg)
+		res, err := svc.SearchContacts(ctx, contacts.SearchContactsRequest{Limit: 5})
+		if err != nil {
+			t.Fatalf("SearchContacts: %v", err)
+		}
+		for i, c := range res.Contacts {
+			if c.ContactPath == "" {
+				t.Errorf("contact[%d] has empty ContactPath", i)
+			}
+			if c.UID == "" {
+				t.Errorf("contact[%d] has empty UID", i)
+			}
+			if c.FullName == "" {
+				t.Errorf("contact[%d] has empty FullName", i)
+			}
+		}
+		t.Logf("search contacts: count=%d total_matched=%d has_more=%v warnings=%d",
+			res.Count, res.TotalMatched, res.HasMore, len(res.Warnings))
+	})
 }
 
 // TestLiveCalendarCRUD runs a double-gated, self-cleaning CalDAV write round-trip
@@ -538,5 +559,445 @@ func TestLiveCalendarCRUD(t *testing.T) {
 		}
 		deleted = true
 		t.Logf("deleted recurring series: action=%q path=%q", delSeries.Action, delSeries.EventPath)
+	})
+}
+
+// TestLiveContactsCRUD runs a double-gated, self-cleaning CardDAV write round-trip
+// against a real iCloud address book. Invoke explicitly with:
+//
+//	ICLOUD_LIVE_WRITE_CONTACTS=1 go test -tags=live -v ./cmd/icloud-mcp -run TestLiveContactsCRUD
+func TestLiveContactsCRUD(t *testing.T) {
+	writeFlag := strings.TrimSpace(os.Getenv("ICLOUD_LIVE_WRITE_CONTACTS"))
+	if writeFlag != "1" && !strings.EqualFold(writeFlag, "true") {
+		t.Skip("set ICLOUD_LIVE_WRITE_CONTACTS=1 to run opt-in live Contacts write round-trip test")
+	}
+
+	cfg, err := config.LoadWithEnvFiles(".env", filepath.Join("..", "..", ".env"))
+	if err != nil {
+		t.Fatalf("load live config: %v", err)
+	}
+	if cfg.ReadOnly {
+		t.Skip("skipping live Contacts write round-trip test: ICLOUD_READ_ONLY is enabled")
+	}
+
+	timeout := cfg.OpTimeout * 4
+	if timeout < 2*time.Minute {
+		timeout = 2 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	svc := contacts.NewService(cfg)
+
+	bookPath := strings.TrimSpace(os.Getenv("ICLOUD_LIVE_WRITE_ADDRESS_BOOK_PATH"))
+	if bookPath == "" {
+		books, err := svc.ListAddressBooks(ctx)
+		if err != nil {
+			t.Fatalf("ListAddressBooks: %v", err)
+		}
+		for _, b := range books {
+			if !b.ReadOnly {
+				bookPath = b.Path
+				t.Logf("resolved default writable address book path=%q (pod=%s)", bookPath, svc.PodHost())
+				break
+			}
+		}
+		if bookPath == "" {
+			t.Fatal("no writable address book found for live Contacts write test")
+		}
+	} else {
+		t.Logf("using ICLOUD_LIVE_WRITE_ADDRESS_BOOK_PATH=%q", bookPath)
+	}
+
+	const liveTestPrefix = "[icloud-mcp live test]"
+
+	registerCleanup := func(t *testing.T, contactPath string, confirmName *string, deleted *bool) {
+		t.Helper()
+		t.Cleanup(func() {
+			if deleted != nil && *deleted {
+				return
+			}
+			cleanTimeout := cfg.OpTimeout
+			if cleanTimeout < 30*time.Second {
+				cleanTimeout = 30 * time.Second
+			}
+			cleanCtx, cleanCancel := context.WithTimeout(context.Background(), cleanTimeout)
+			defer cleanCancel()
+
+			name := ""
+			if confirmName != nil {
+				name = *confirmName
+			}
+			_, delErr := svc.DeleteContact(cleanCtx, contacts.DeleteContactRequest{
+				ContactPath: contactPath,
+				ConfirmName: name,
+			})
+			if errors.Is(delErr, contacts.ErrConfirmationRequired) {
+				if cur, getErr := svc.GetContact(cleanCtx, contacts.GetContactRequest{
+					ContactPath: contactPath,
+				}); getErr == nil && strings.HasPrefix(cur.FullName, liveTestPrefix) {
+					_, delErr = svc.DeleteContact(cleanCtx, contacts.DeleteContactRequest{
+						ContactPath: contactPath,
+						ConfirmName: cur.FullName,
+					})
+				}
+			}
+			if delErr != nil && !errors.Is(delErr, contacts.ErrNotFound) {
+				t.Logf("cleanup DeleteContact(%q): %v", contactPath, delErr)
+			} else if delErr == nil {
+				t.Logf("cleanup deleted leftover test contact %q", contactPath)
+			}
+		})
+	}
+
+	findLabeledValue := func(items []contacts.LabeledValue, value string) (contacts.LabeledValue, bool) {
+		for _, item := range items {
+			if item.Value == value {
+				return item, true
+			}
+		}
+		return contacts.LabeledValue{}, false
+	}
+
+	t.Run("Person contact CRUD, yearless birthday, custom labels, dry-run, ETag conflict and confirm_name guard", func(t *testing.T) {
+		const (
+			givenName       = liveTestPrefix + " Ada"
+			familyName      = "Lovelace"
+			expectedFN      = liveTestPrefix + " Ada Lovelace"
+			origTitle       = "Research Engineer"
+			updatedTitle    = "Principal Engineer"
+			origBirthday    = "--12-10"
+			updatedBirthday = "1990-12-10"
+			billingEmail    = "live-test-billing@example.com"
+			billingLabel    = "Billing Desk"
+			mobilePhone     = "+1 (415) 555-0192"
+			dispatchPhone   = "+1 (415) 555-0193"
+			dispatchLabel   = "Dispatch Line"
+			city            = "Zurichville"
+			testURL         = "https://example.com/icloud-mcp-live-test"
+			origNote        = "First line; with semicolon\nSecond line; still clean"
+		)
+
+		created, err := svc.CreateContact(ctx, contacts.CreateContactRequest{
+			AddressBookPath: bookPath,
+			GivenName:       givenName,
+			FamilyName:      familyName,
+			Title:           origTitle,
+			Birthday:        origBirthday,
+			Emails: []contacts.LabeledValue{
+				{Type: "work", Label: billingLabel, Value: billingEmail},
+			},
+			Phones: []contacts.LabeledValue{
+				{Type: "mobile", Value: mobilePhone},
+				{Type: "work", Label: dispatchLabel, Value: dispatchPhone},
+			},
+			Addresses: []contacts.PostalAddress{
+				{
+					Type:       "work",
+					Street:     "100 Live Test Plaza",
+					City:       city,
+					Region:     "CA",
+					PostalCode: "94105",
+					Country:    "USA",
+				},
+			},
+			URLs: []string{testURL},
+			Note: origNote,
+		})
+		if err != nil {
+			t.Fatalf("CreateContact(person): %v", err)
+		}
+		confirmName := created.FullName
+		deleted := false
+		registerCleanup(t, created.ContactPath, &confirmName, &deleted)
+		t.Logf("created person contact: path=%q uid=%q etag=%q", created.ContactPath, created.UID, created.ETag)
+
+		if created.ContactPath == "" || created.UID == "" {
+			t.Fatalf("expected non-empty ContactPath and UID, got path=%q uid=%q", created.ContactPath, created.UID)
+		}
+		if created.FullName != expectedFN {
+			t.Errorf("created.FullName = %q, want %q", created.FullName, expectedFN)
+		}
+
+		verifyPersonDetail := func(stage string, got *contacts.ContactDetail, wantTitle, wantBirthday string) {
+			t.Helper()
+			if got.UID != created.UID {
+				t.Errorf("%s: UID = %q, want %q", stage, got.UID, created.UID)
+			}
+			if got.FullName != expectedFN {
+				t.Errorf("%s: FullName = %q, want %q", stage, got.FullName, expectedFN)
+			}
+			if got.Title != wantTitle {
+				t.Errorf("%s: Title = %q, want %q", stage, got.Title, wantTitle)
+			}
+			if got.Birthday != wantBirthday {
+				t.Errorf("%s: Birthday = %q, want %q", stage, got.Birthday, wantBirthday)
+			}
+			if got.Note != origNote {
+				t.Errorf("%s: Note = %q, want %q", stage, got.Note, origNote)
+			}
+			if strings.Contains(got.Note, `\;`) {
+				t.Errorf("%s: Note contains escaped semicolon: %q", stage, got.Note)
+			}
+
+			if em, ok := findLabeledValue(got.Emails, billingEmail); !ok {
+				t.Errorf("%s: missing email %q in %+v", stage, billingEmail, got.Emails)
+			} else if em.Label != billingLabel {
+				t.Errorf("%s: email label = %q, want %q", stage, em.Label, billingLabel)
+			}
+
+			if ph, ok := findLabeledValue(got.Phones, mobilePhone); !ok {
+				t.Errorf("%s: missing mobile phone %q in %+v", stage, mobilePhone, got.Phones)
+			} else if ph.Type != "cell" {
+				t.Errorf("%s: mobile phone type = %q, want %q", stage, ph.Type, "cell")
+			}
+
+			if ph, ok := findLabeledValue(got.Phones, dispatchPhone); !ok {
+				t.Errorf("%s: missing custom-labeled phone %q in %+v", stage, dispatchPhone, got.Phones)
+			} else if ph.Label != dispatchLabel {
+				t.Errorf("%s: custom phone label = %q, want %q", stage, ph.Label, dispatchLabel)
+			}
+
+			foundAddr := false
+			for _, addr := range got.Addresses {
+				if addr.City == city {
+					foundAddr = true
+					break
+				}
+			}
+			if !foundAddr {
+				t.Errorf("%s: missing postal address with city %q in %+v", stage, city, got.Addresses)
+			}
+
+			foundURL := false
+			for _, u := range got.URLs {
+				if u == testURL {
+					foundURL = true
+					break
+				}
+			}
+			if !foundURL {
+				t.Errorf("%s: missing URL %q in %+v", stage, testURL, got.URLs)
+			}
+		}
+
+		byPath, err := svc.GetContact(ctx, contacts.GetContactRequest{ContactPath: created.ContactPath})
+		if err != nil {
+			t.Fatalf("GetContact(by path): %v", err)
+		}
+		verifyPersonDetail("GetContact(by path)", byPath, origTitle, origBirthday)
+		t.Logf("fetched by path: uid=%q etag=%q birthday=%q", byPath.UID, byPath.ETag, byPath.Birthday)
+
+		byUID, err := svc.GetContact(ctx, contacts.GetContactRequest{
+			AddressBookPath: bookPath,
+			UID:             created.UID,
+		})
+		if err != nil {
+			t.Fatalf("GetContact(by UID): %v", err)
+		}
+		if byUID.ContactPath != created.ContactPath {
+			t.Errorf("GetContact(by UID).ContactPath = %q, want %q", byUID.ContactPath, created.ContactPath)
+		}
+		verifyPersonDetail("GetContact(by UID)", byUID, origTitle, origBirthday)
+
+		assertSearchFindsCreated := func(label, query string) {
+			t.Helper()
+			res, searchErr := svc.SearchContacts(ctx, contacts.SearchContactsRequest{
+				AddressBookPath: bookPath,
+				Query:           query,
+				Limit:           25,
+			})
+			if searchErr != nil {
+				t.Fatalf("SearchContacts(%s): %v", label, searchErr)
+			}
+			for _, c := range res.Contacts {
+				if c.UID == created.UID {
+					return
+				}
+			}
+			t.Errorf("SearchContacts(%s, query=%q) did not return created UID %q (matched=%d)",
+				label, query, created.UID, res.TotalMatched)
+		}
+		assertSearchFindsCreated("phone digits", "4155550192")
+		assertSearchFindsCreated("multi-token prefix+city", liveTestPrefix+" "+city)
+
+		dryTitle := "Dry Run Should Not Persist"
+		dryUpdate, err := svc.UpdateContact(ctx, contacts.UpdateContactRequest{
+			ContactPath: created.ContactPath,
+			ETag:        byPath.ETag,
+			DryRun:      true,
+			Title:       &dryTitle,
+		})
+		if err != nil {
+			t.Fatalf("UpdateContact(dry_run=true): %v", err)
+		}
+		if !dryUpdate.DryRun || dryUpdate.Title != dryTitle {
+			t.Errorf("UpdateContact(dry_run=true) unexpected preview: dry_run=%v title=%q", dryUpdate.DryRun, dryUpdate.Title)
+		}
+		afterDry, err := svc.GetContact(ctx, contacts.GetContactRequest{ContactPath: created.ContactPath})
+		if err != nil {
+			t.Fatalf("GetContact(after dry_run update): %v", err)
+		}
+		if afterDry.Title != origTitle {
+			t.Errorf("dry_run UpdateContact mutated server Title to %q, want %q", afterDry.Title, origTitle)
+		}
+
+		newTitle := updatedTitle
+		newBirthday := updatedBirthday
+		updated, err := svc.UpdateContact(ctx, contacts.UpdateContactRequest{
+			ContactPath: created.ContactPath,
+			ETag:        byPath.ETag,
+			Title:       &newTitle,
+			Birthday:    &newBirthday,
+		})
+		if err != nil {
+			t.Fatalf("UpdateContact(person): %v", err)
+		}
+		if updated.DryRun {
+			t.Errorf("UpdateContact(person).DryRun = true, want false")
+		}
+		if updated.Title != updatedTitle || updated.Birthday != updatedBirthday {
+			t.Errorf("updated fields mismatch: title=%q birthday=%q, want title=%q birthday=%q",
+				updated.Title, updated.Birthday, updatedTitle, updatedBirthday)
+		}
+
+		afterUpdate, err := svc.GetContact(ctx, contacts.GetContactRequest{ContactPath: created.ContactPath})
+		if err != nil {
+			t.Fatalf("GetContact(after update): %v", err)
+		}
+		verifyPersonDetail("GetContact(after update)", afterUpdate, updatedTitle, updatedBirthday)
+		if afterUpdate.ETag == "" {
+			t.Errorf("expected non-empty ETag after UpdateContact")
+		} else if byPath.ETag != "" && afterUpdate.ETag == byPath.ETag {
+			t.Errorf("expected ETag to change after UpdateContact, still %q", afterUpdate.ETag)
+		}
+		t.Logf("updated person contact: birthday=%q old_etag=%q new_etag=%q",
+			afterUpdate.Birthday, byPath.ETag, afterUpdate.ETag)
+
+		staleETag := byPath.ETag
+		if staleETag == "" || staleETag == afterUpdate.ETag {
+			staleETag = "stale-etag"
+		}
+		conflictTitle := "Stale ETag Should Fail"
+		_, err = svc.UpdateContact(ctx, contacts.UpdateContactRequest{
+			ContactPath: created.ContactPath,
+			ETag:        staleETag,
+			Title:       &conflictTitle,
+		})
+		if !errors.Is(err, contacts.ErrConflict) {
+			t.Fatalf("UpdateContact(stale ETag): got err=%v, want errors.Is(_, contacts.ErrConflict)", err)
+		}
+		t.Logf("verified stale ETag conflict error: %v", err)
+
+		_, err = svc.DeleteContact(ctx, contacts.DeleteContactRequest{
+			ContactPath: created.ContactPath,
+		})
+		if !errors.Is(err, contacts.ErrConfirmationRequired) {
+			t.Fatalf("DeleteContact(without confirm_name): got err=%v, want errors.Is(_, contacts.ErrConfirmationRequired)", err)
+		}
+		t.Logf("verified confirm_name guard error: %v", err)
+
+		dryDel, err := svc.DeleteContact(ctx, contacts.DeleteContactRequest{
+			ContactPath: created.ContactPath,
+			DryRun:      true,
+		})
+		if err != nil {
+			t.Fatalf("DeleteContact(dry_run=true): %v", err)
+		}
+		if !dryDel.DryRun || dryDel.Deleted || dryDel.ContactPath != created.ContactPath {
+			t.Errorf("DeleteContact(dry_run=true) unexpected result: %+v", dryDel)
+		}
+
+		delRes, err := svc.DeleteContact(ctx, contacts.DeleteContactRequest{
+			ContactPath: created.ContactPath,
+			ConfirmName: afterUpdate.FullName,
+			ETag:        afterUpdate.ETag,
+		})
+		if err != nil {
+			t.Fatalf("DeleteContact(with confirm_name and ETag): %v", err)
+		}
+		if !delRes.Deleted || delRes.DryRun {
+			t.Errorf("DeleteContact(person) unexpected result: %+v", delRes)
+		}
+		deleted = true
+		t.Logf("deleted person contact: path=%q uid=%q", delRes.ContactPath, delRes.UID)
+
+		_, err = svc.GetContact(ctx, contacts.GetContactRequest{ContactPath: created.ContactPath})
+		if !errors.Is(err, contacts.ErrNotFound) {
+			t.Fatalf("GetContact(after delete): got err=%v, want errors.Is(_, contacts.ErrNotFound)", err)
+		}
+	})
+
+	t.Run("Org-only contact FN sync and UID delete", func(t *testing.T) {
+		const (
+			origOrg    = liveTestPrefix + " Widgets LLC"
+			updatedOrg = liveTestPrefix + " Widgets Global"
+		)
+
+		created, err := svc.CreateContact(ctx, contacts.CreateContactRequest{
+			AddressBookPath: bookPath,
+			Organization:    origOrg,
+		})
+		if err != nil {
+			t.Fatalf("CreateContact(org-only): %v", err)
+		}
+		confirmName := created.FullName
+		deleted := false
+		registerCleanup(t, created.ContactPath, &confirmName, &deleted)
+		t.Logf("created org-only contact: path=%q uid=%q fn=%q", created.ContactPath, created.UID, created.FullName)
+
+		if created.FullName != origOrg || created.Organization != origOrg {
+			t.Errorf("created org-only contact mismatch: fn=%q org=%q, want %q",
+				created.FullName, created.Organization, origOrg)
+		}
+
+		newOrg := updatedOrg
+		updated, err := svc.UpdateContact(ctx, contacts.UpdateContactRequest{
+			ContactPath:  created.ContactPath,
+			ETag:         created.ETag,
+			Organization: &newOrg,
+		})
+		if err != nil {
+			t.Fatalf("UpdateContact(org-only): %v", err)
+		}
+		if updated.FullName != "" {
+			confirmName = updated.FullName
+		}
+		if updated.Organization != updatedOrg || updated.FullName != updatedOrg {
+			t.Errorf("updated org-only contact mismatch: fn=%q org=%q, want %q",
+				updated.FullName, updated.Organization, updatedOrg)
+		}
+
+		fetched, err := svc.GetContact(ctx, contacts.GetContactRequest{ContactPath: created.ContactPath})
+		if err != nil {
+			t.Fatalf("GetContact(org-only after update): %v", err)
+		}
+		if fetched.FullName != "" {
+			confirmName = fetched.FullName
+		}
+		if fetched.Organization != updatedOrg || fetched.FullName != updatedOrg {
+			t.Errorf("fetched org-only contact mismatch: fn=%q org=%q, want %q",
+				fetched.FullName, fetched.Organization, updatedOrg)
+		}
+		t.Logf("verified org-only FN sync: org=%q fn=%q", fetched.Organization, fetched.FullName)
+
+		delRes, err := svc.DeleteContact(ctx, contacts.DeleteContactRequest{
+			AddressBookPath: bookPath,
+			UID:             created.UID,
+			ConfirmName:     fetched.FullName,
+		})
+		if err != nil {
+			t.Fatalf("DeleteContact(org-only by UID): %v", err)
+		}
+		if !delRes.Deleted || delRes.DryRun || delRes.UID != created.UID {
+			t.Errorf("DeleteContact(org-only by UID) unexpected result: %+v", delRes)
+		}
+		deleted = true
+		t.Logf("deleted org-only contact by UID: uid=%q path=%q", delRes.UID, delRes.ContactPath)
+
+		_, err = svc.GetContact(ctx, contacts.GetContactRequest{ContactPath: created.ContactPath})
+		if !errors.Is(err, contacts.ErrNotFound) {
+			t.Fatalf("GetContact(org-only after delete): got err=%v, want errors.Is(_, contacts.ErrNotFound)", err)
+		}
 	})
 }
