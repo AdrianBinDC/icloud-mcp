@@ -666,7 +666,14 @@ func (s *Service) DeleteContact(ctx context.Context, req DeleteContactRequest) (
 			return nil, pathErr
 		}
 		contactPath = validated
-	} else {
+	}
+
+	// Hoist missing confirm_name check before any network fetch so blind deletes fail fast in 0 ms.
+	if !req.DryRun && strings.TrimSpace(req.ConfirmName) == "" {
+		return nil, fmt.Errorf("%w: run with dry_run=true first, confirm with the user, and pass confirm_name matching the contact's full_name", ErrConfirmationRequired)
+	}
+
+	if contactPath == "" {
 		found, foundBook, findErr := s.findContactByUID(ctx, bookPath, uid)
 		if findErr != nil {
 			return nil, findErr

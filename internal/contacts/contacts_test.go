@@ -45,6 +45,8 @@ type mockPodServer struct {
 	nextErrBody        string
 	noETagOnPut        bool
 	rejectScopedProps  bool
+	getContentType     string
+	omitGetContentType bool
 	bookErrors         map[string]int
 	lastPutIfMatch     string
 	lastPutIfNoneMatch string
@@ -162,12 +164,19 @@ func (m *mockPodServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		m.mu.Lock()
 		c, exists := m.cards[r.URL.Path]
+		ct := m.getContentType
+		omitCT := m.omitGetContentType
 		m.mu.Unlock()
 		if !exists {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		w.Header().Set("Content-Type", "text/vcard; charset=utf-8")
+		if !omitCT {
+			if ct == "" {
+				ct = "text/vcard; charset=utf-8"
+			}
+			w.Header().Set("Content-Type", ct)
+		}
 		w.Header().Set("ETag", c.etag)
 		w.Header().Set("Last-Modified", c.modTime.UTC().Format(http.TimeFormat))
 		w.WriteHeader(http.StatusOK)
@@ -1382,13 +1391,26 @@ func TestDeleteGuardsAndGroupProtection(t *testing.T) {
 		t.Fatalf("expected ErrValidation when passing collection path to DeleteContact, got %v", err)
 	}
 
-	// 2. Missing or mismatched ConfirmName must fail with ErrConfirmationRequired (and zero PII in error!).
+	// 2. Missing ConfirmName must fail fast BEFORE any HTTP call (0 requests, zero PII in error!).
+	reqsBefore := pod.requestCount.Load()
 	_, err := svc.DeleteContact(ctx, DeleteContactRequest{ContactPath: personPath})
 	if !errors.Is(err, ErrConfirmationRequired) {
 		t.Fatalf("expected ErrConfirmationRequired without ConfirmName, got %v", err)
 	}
+	if pod.requestCount.Load() != reqsBefore {
+		t.Fatalf("expected 0 HTTP requests on missing ConfirmName, got %d", pod.requestCount.Load()-reqsBefore)
+	}
 	if strings.Contains(err.Error(), "Jane Doe") {
 		t.Errorf("ErrConfirmationRequired must not leak contact FullName into error string: %v", err)
+	}
+
+	// Missing ConfirmName with UID must also fail fast before any HTTP call.
+	_, err = svc.DeleteContact(ctx, DeleteContactRequest{UID: "p-1"})
+	if !errors.Is(err, ErrConfirmationRequired) {
+		t.Fatalf("expected ErrConfirmationRequired without ConfirmName (by UID), got %v", err)
+	}
+	if pod.requestCount.Load() != reqsBefore {
+		t.Fatalf("expected 0 HTTP requests on missing ConfirmName (by UID), got %d", pod.requestCount.Load()-reqsBefore)
 	}
 
 	_, err = svc.DeleteContact(ctx, DeleteContactRequest{ContactPath: personPath, ConfirmName: "Wrong Name"})
@@ -1479,5 +1501,91 @@ func TestSearchGroupFilterScopedFallbackPartialDecodeAndMultiBookWarnings(t *tes
 	}
 	if roPod.writeCount.Load() != 0 {
 		t.Fatalf("expected 0 PUT calls when all address books are read-only, got %d", roPod.writeCount.Load())
+	}
+}
+
+func TestGetUpdateDeleteAcceptsICloudTextPlainContentType(t *testing.T) {
+	pod := newMockPodServer(t, nil)
+	disc := newMockDiscoveryServer(t, pod.server.URL)
+	svc := NewService(testConfig(disc.server.URL, false))
+	ctx := context.Background()
+
+	contactPath := testBookPath + "icloud-plain.vcf"
+	pod.seedCard(contactPath, "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:plain-1\r\nN:Byron;Ada;;;\r\nFN:Ada Byron\r\nTITLE:Engineer\r\nEND:VCARD\r\n")
+
+	// Apple iCloud CardDAV serves direct GET of .vcf resources as text/plain (or text/x-vcard).
+	for _, tc := range []struct {
+		name   string
+		ct     string
+		omitCT bool
+	}{
+		{name: "text/plain", ct: "text/plain"},
+		{name: "text/plain with charset", ct: "text/plain; charset=utf-8"},
+		{name: "text/x-vcard", ct: "text/x-vcard; charset=utf-8"},
+		{name: "omitted Content-Type", omitCT: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod.mu.Lock()
+			pod.getContentType = tc.ct
+			pod.omitGetContentType = tc.omitCT
+			pod.mu.Unlock()
+
+			got, err := svc.GetContact(ctx, GetContactRequest{ContactPath: contactPath})
+			if err != nil {
+				t.Fatalf("GetContact failed for %s: %v", tc.name, err)
+			}
+			if got.FullName != "Ada Byron" || got.ETag == "" {
+				t.Fatalf("unexpected GetContact result for %s: %+v", tc.name, got)
+			}
+		})
+	}
+
+	// Non-vCard Content-Type (e.g. HTML error/captive page) must still be rejected.
+	pod.mu.Lock()
+	pod.getContentType = "text/html; charset=utf-8"
+	pod.omitGetContentType = false
+	pod.mu.Unlock()
+	if _, err := svc.GetContact(ctx, GetContactRequest{ContactPath: contactPath}); err == nil || !strings.Contains(err.Error(), "unexpected Content-Type") {
+		t.Fatalf("expected unexpected Content-Type error for text/html, got %v", err)
+	}
+
+	// Verify full Update (dry_run + real) and Delete (dry_run + real) work under text/plain.
+	pod.mu.Lock()
+	pod.getContentType = "text/plain"
+	pod.mu.Unlock()
+
+	dryUpd, err := svc.UpdateContact(ctx, UpdateContactRequest{
+		ContactPath: contactPath,
+		Title:       strPtr("Architect"),
+		DryRun:      true,
+	})
+	if err != nil || !dryUpd.DryRun || dryUpd.Title != "Architect" {
+		t.Fatalf("UpdateContact(dry_run) under text/plain failed: (%+v, %v)", dryUpd, err)
+	}
+
+	upd, err := svc.UpdateContact(ctx, UpdateContactRequest{
+		ContactPath: contactPath,
+		ETag:        dryUpd.ETag,
+		Title:       strPtr("Architect"),
+	})
+	if err != nil || upd.Title != "Architect" {
+		t.Fatalf("UpdateContact under text/plain failed: (%+v, %v)", upd, err)
+	}
+
+	dryDel, err := svc.DeleteContact(ctx, DeleteContactRequest{
+		ContactPath: contactPath,
+		DryRun:      true,
+	})
+	if err != nil || !dryDel.DryRun || dryDel.Deleted {
+		t.Fatalf("DeleteContact(dry_run) under text/plain failed: (%+v, %v)", dryDel, err)
+	}
+
+	del, err := svc.DeleteContact(ctx, DeleteContactRequest{
+		ContactPath: contactPath,
+		ConfirmName: "Ada Byron",
+		ETag:        upd.ETag,
+	})
+	if err != nil || !del.Deleted {
+		t.Fatalf("DeleteContact under text/plain failed: (%+v, %v)", del, err)
 	}
 }

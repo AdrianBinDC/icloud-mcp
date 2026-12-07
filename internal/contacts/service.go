@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/AdrianBinDC/icloud-mcp/internal/config"
 	"github.com/AdrianBinDC/icloud-mcp/internal/httpx"
+	"github.com/emersion/go-vcard"
 	"github.com/emersion/go-webdav"
 	"github.com/emersion/go-webdav/carddav"
 )
@@ -346,7 +348,7 @@ func withSessionOpts[T any](ctx context.Context, s *Service, retryOn404 bool, fn
 // getAddressObjectWithRetry fetches a single .vcf object and retries once after a short
 // cancellable backoff if iCloud returns a transient HTTP 400 Bad Request on the first GET.
 func (s *Service) getAddressObjectWithRetry(ctx context.Context, sess *cardDAVSession, contactPath string) (*carddav.AddressObject, error) {
-	obj, err := sess.client.GetAddressObject(ctx, contactPath)
+	obj, err := s.fetchAddressObject(ctx, sess, contactPath)
 	if err == nil {
 		return obj, nil
 	}
@@ -367,12 +369,90 @@ func (s *Service) getAddressObjectWithRetry(ctx context.Context, sess *cardDAVSe
 	}
 
 	httpx.ResetDAVError(ctx)
-	retryObj, retryErr := sess.client.GetAddressObject(ctx, contactPath)
+	retryObj, retryErr := s.fetchAddressObject(ctx, sess, contactPath)
 	if retryErr != nil {
 		s.logDAVError(ctx, "carddav_fetch_failed_after_400_retry", sess.podHost, retryErr)
 		return nil, retryErr
 	}
 	return retryObj, nil
+}
+
+// fetchAddressObject executes a direct CardDAV GET for contactPath on sess.podOrigin.
+// Unlike emersion/go-webdav v0.8.0's Client.GetAddressObject (which rejects any
+// Content-Type other than exact "text/vcard"), Apple iCloud CardDAV serves direct .vcf
+// GET responses with "Content-Type: text/plain" (or "text/x-vcard"). We accept
+// text/vcard, text/x-vcard, text/plain, or an empty Content-Type and decode with go-vcard.
+func (s *Service) fetchAddressObject(ctx context.Context, sess *cardDAVSession, contactPath string) (*carddav.AddressObject, error) {
+	origin := strings.TrimRight(sess.podOrigin, "/")
+	if origin == "" {
+		return nil, fmt.Errorf("contacts: missing CardDAV pod origin")
+	}
+	targetURL := origin + "/" + strings.TrimLeft(contactPath, "/")
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("build GET request: %w", err)
+	}
+	req.Header.Set("Accept", "text/vcard, text/x-vcard;q=0.9, text/plain;q=0.8")
+
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if statusText := http.StatusText(resp.StatusCode); statusText != "" {
+			return nil, fmt.Errorf("%d %s", resp.StatusCode, statusText)
+		}
+		return nil, fmt.Errorf("%d", resp.StatusCode)
+	}
+
+	if ct := strings.TrimSpace(resp.Header.Get("Content-Type")); ct != "" {
+		mediaType, _, parseErr := mime.ParseMediaType(ct)
+		if parseErr != nil {
+			return nil, fmt.Errorf("carddav: invalid Content-Type %q: %w", ct, parseErr)
+		}
+		if !isAcceptableVCardMediaType(mediaType) {
+			return nil, fmt.Errorf("carddav: unexpected Content-Type %q for vCard resource", mediaType)
+		}
+	}
+
+	// Cap vCard payload defensively at 16 MiB (accommodating high-res embedded PHOTO blobs).
+	const maxVCardBytes = 16 << 20
+	card, err := vcard.NewDecoder(io.LimitReader(resp.Body, maxVCardBytes)).Decode()
+	if err != nil {
+		return nil, fmt.Errorf("carddav: decode vCard: %w", err)
+	}
+
+	resolvedPath := contactPath
+	if resp.Request != nil && resp.Request.URL != nil && resp.Request.URL.Path != "" {
+		resolvedPath = resp.Request.URL.Path
+	}
+
+	ao := &carddav.AddressObject{
+		Path: resolvedPath,
+		ETag: normalizeETag(resp.Header.Get("ETag")),
+		Card: card,
+	}
+	if lm := strings.TrimSpace(resp.Header.Get("Last-Modified")); lm != "" {
+		if t, parseErr := http.ParseTime(lm); parseErr == nil {
+			ao.ModTime = t
+		}
+	}
+	return ao, nil
+}
+
+func isAcceptableVCardMediaType(mediaType string) bool {
+	switch strings.ToLower(strings.TrimSpace(mediaType)) {
+	case vcard.MIMEType, "text/x-vcard", "text/plain":
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Service) logWarn(ctx context.Context, msg string, attrs ...slog.Attr) {
