@@ -2,7 +2,7 @@
 
 > **Your Apple iCloud Mail, Calendar, and Contacts — natively on Linux, in a 14 MB Go container, over Streamable HTTP MCP.**
 
-**Protocol:** Streamable HTTP (stateless), dual-era — protocol versions `2026-07-28`, `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05`. Modern clients negotiate via `server/discover`; `tools/list` and `server/discover` carry cache hints (`ttlMs: 300000`, `cacheScope: "public"`).
+**Protocol:** Streamable HTTP (stateless only), dual-era — protocol versions `2026-07-28`, `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05`. Modern clients negotiate via `server/discover`; `tools/list` and `server/discover` carry cache hints (`ttlMs: 300000`, `cacheScope: "public"`). The server exposes **tools only** — no resources, prompts, elicitation, sampling, roots, completion, logging notifications, Tasks/Apps/Skills extensions, or stdio transport — and its capabilities advertise nothing else.
 
 `icloud-mcp` gives AI agents like **Hermes**, Claude, and any MCP-compatible client fast, secure, always-on access to your Apple iCloud account using open standards (**IMAP/SMTP**, **CalDAV**, **CardDAV**) and an **Apple App-Specific Password** — **no macOS, no AppleScript, and no headless browser required.**
 
@@ -121,7 +121,7 @@ hermes gateway restart   # if running the Hermes messaging gateway so it picks u
 
 ## 🔐 Authentication Model
 
-`icloud-mcp` uses a **custom static Bearer token** (`MCP_AUTH_TOKEN`), not OAuth. Authorization is optional in the MCP authorization spec and custom strategies are allowed, so no OAuth Protected Resource Metadata endpoint is served and clients must not expect a `resource_metadata`/`scope` challenge: unauthenticated requests to `/mcp` get `401` with `WWW-Authenticate: Bearer`. Send the token as `Authorization: Bearer <MCP_AUTH_TOKEN>` on every `/mcp` request ( `/healthz` is unauthenticated). Requests with a present-but-invalid `Origin` header are rejected with `403` before auth runs; non-browser clients send no `Origin` and are unaffected. Keep the token secret — it is the only credential MCP clients ever see; your Apple App-Specific Password never leaves the server.
+`icloud-mcp` uses a **custom static Bearer token** (`MCP_AUTH_TOKEN`), not OAuth. Authorization is optional in the MCP authorization spec and custom strategies are allowed, so no OAuth Protected Resource Metadata endpoint is served and clients must not expect a `resource_metadata`/`scope` challenge: unauthenticated requests to `/mcp` get `401` with `WWW-Authenticate: Bearer`. Send the token as `Authorization: Bearer <MCP_AUTH_TOKEN>` on every `/mcp` request (`/healthz` is unauthenticated). Requests with a present-but-invalid `Origin` header are rejected with `403` before auth runs; non-browser clients send no `Origin` and are unaffected. Keep the token secret — it is the only credential MCP clients ever see; your Apple App-Specific Password never leaves the server.
 
 ---
 
