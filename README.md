@@ -130,7 +130,6 @@ hermes gateway restart   # if running the Hermes messaging gateway so it picks u
 | `MCP_PORT` | No | `18420` | Single source of truth for HTTP port (Go, Docker, `--healthcheck`) |
 | `MCP_BIND_HOST` | No | `127.0.0.1` | Bind host (`compose.yaml` sets `0.0.0.0` inside Docker; host stays `127.0.0.1`) |
 | `MCP_AUTH_TOKEN` | No | `""` | Bearer token required on `/mcp` when set |
-| `MCP_STATELESS` | No | `true` | Stateless Streamable HTTP mode so container restarts stay invisible to clients |
 | `MCP_LOG_LEVEL` | No | `info` | Structured log verbosity (`debug`, `info`, `warn`, `error`); never logs message contents or secrets |
 | `MCP_LOG_FORMAT` | No | `text` | Log output format (`text` or `json`) |
 | `ICLOUD_READ_ONLY` | No | `false` | **Kill-switch:** blocks all mutating tools across Mail, Calendar, and Contacts |

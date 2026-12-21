@@ -89,7 +89,6 @@ func main() {
 			"addr", cfg.HTTPAddr,
 			"version", mcpserver.ServerVersion,
 			"auth_enabled", cfg.AuthToken != "",
-			"stateless", cfg.Stateless,
 			"log_level", cfg.LogLevel,
 			"log_format", cfg.LogFormat,
 			"read_only", cfg.ReadOnly,
