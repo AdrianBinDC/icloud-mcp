@@ -34,8 +34,7 @@ const (
 
 // expectedFail maps check name -> fixing issue. Empty after #30.
 var expectedFail = map[string]string{
-	"tools/list/output-schemas":    "#27/#28/#29",
-	"tools/call/structured-output": "#27",
+	"tools/list/output-schemas": "#27/#28/#29",
 }
 
 // expectedAnnotations pins the hint values for every tool. A nil
@@ -637,6 +636,59 @@ func TestConformancePerfBaseline(t *testing.T) {
 	}
 	probe(t, 1, "server/discover")
 	probe(t, 2, "tools/list")
+}
+
+// TestConformanceMailStructuredOutput validates structuredContent + the
+// TextContent JSON mirror for representative mail tools against the fake
+// IMAP backend.
+func TestConformanceMailStructuredOutput(t *testing.T) {
+	ts, _ := setupTestServer(t, nil)
+	meta := confMeta(confVersion)
+	cases := []struct {
+		id   int
+		name string
+		args map[string]any
+	}{
+		{id: 21, name: "mail_list_mailboxes", args: map[string]any{"include_counts": false}},
+		{id: 22, name: "mail_search_messages", args: map[string]any{"mailbox": "INBOX", "limit": 10}},
+		{id: 23, name: "mail_get_message", args: map[string]any{"mailbox": "INBOX", "uid": 1}},
+		{id: 24, name: "mail_delete_by_filter", args: map[string]any{"mailbox": "INBOX", "from": "example.com", "dry_run": true, "max_messages": 10}},
+	}
+	for _, tc := range cases {
+		call := confBody(t, tc.id, "tools/call", confParams(meta, map[string]any{
+			"name": tc.name, "arguments": tc.args,
+		}))
+		r := doRaw(t, ts, call, modernHeaders("tools/call", tc.name))
+		if r.status != http.StatusOK {
+			t.Fatalf("%s status = %d (body %q)", tc.name, r.status, r.raw)
+		}
+		res := r.result(t)
+		if err := requireResultType(res); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if _, ok := res["structuredContent"]; !ok {
+			t.Fatalf("%s: missing structuredContent", tc.name)
+		}
+		content, _ := res["content"].([]any)
+		if len(content) == 0 {
+			t.Fatalf("%s: missing TextContent mirror", tc.name)
+		}
+		text, _ := content[0].(map[string]any)["text"].(string)
+		var mirrored, structured map[string]any
+		if err := json.Unmarshal([]byte(text), &mirrored); err != nil {
+			t.Fatalf("%s: TextContent mirror not JSON: %v", tc.name, err)
+		}
+		structured, _ = res["structuredContent"].(map[string]any)
+		if structured == nil {
+			t.Fatalf("%s: structuredContent not an object", tc.name)
+		}
+		// Mirror and structuredContent must describe the same payload.
+		m1, _ := json.Marshal(mirrored)
+		m2, _ := json.Marshal(structured)
+		if string(m1) != string(m2) {
+			t.Fatalf("%s: TextContent mirror differs from structuredContent", tc.name)
+		}
+	}
 }
 
 // TestConformanceRateLimit verifies burst+1 raw POSTs against a low-burst

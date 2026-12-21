@@ -116,6 +116,21 @@ type moveByFilterArgs struct {
 	MaxMessages        int      `json:"max_messages,omitempty" jsonschema:"Safety cap on messages moved per call (default 500, max 2000)"`
 }
 
+type listMailboxesResult struct {
+	Mailboxes []mail.Mailbox `json:"mailboxes"`
+}
+
+type updateFlagsResult struct {
+	Updated bool     `json:"updated"`
+	UIDs    []uint32 `json:"uids"`
+}
+
+type moveMessageResult struct {
+	Moved              bool     `json:"moved"`
+	UIDs               []uint32 `json:"uids"`
+	DestinationMailbox string   `json:"destination_mailbox"`
+}
+
 type unsubscribeArgs struct {
 	Mailbox      string `json:"mailbox,omitempty" jsonschema:"Mailbox name or alias (default INBOX)"`
 	UID          uint32 `json:"uid" jsonschema:"IMAP UID of the newsletter/mailing-list message"`
@@ -135,7 +150,7 @@ func registerMailTools(srv *mcp.Server, deps Deps) {
 		Name:        "mail_list_mailboxes",
 		Description: "List all Apple iCloud Mail IMAP mailboxes with special-use roles and optional message/unread counts.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
-	}, func(ctx context.Context, args listMailboxesArgs, meta *toolMeta) (any, error) {
+	}, func(ctx context.Context, args listMailboxesArgs, meta *toolMeta) (listMailboxesResult, error) {
 		ctx, cancel := withOpTimeout(ctx, deps.Config)
 		defer cancel()
 
@@ -147,20 +162,20 @@ func registerMailTools(srv *mcp.Server, deps Deps) {
 
 		mailboxes, err := deps.Mail.ListMailboxes(ctx, includeCounts)
 		if err != nil {
-			return nil, err
+			return listMailboxesResult{}, err
 		}
 		if mailboxes == nil {
 			mailboxes = []mail.Mailbox{}
 		}
 		meta.Add(slog.Int("result_count", len(mailboxes)))
-		return map[string]any{"mailboxes": mailboxes}, nil
+		return listMailboxesResult{Mailboxes: mailboxes}, nil
 	})
 
 	addLoggedTool(srv, deps, &mcp.Tool{
 		Name:        "mail_search_messages",
 		Description: "Search iCloud Mail newest-first by UID with total_matched, has_more, before_uid cursor pagination, and mode (full, lite, or uids_only). For bulk delete/move by sender, prefer mail_delete_by_filter or mail_move_by_filter instead of paginating UIDs.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
-	}, func(ctx context.Context, args searchMessagesArgs, meta *toolMeta) (any, error) {
+	}, func(ctx context.Context, args searchMessagesArgs, meta *toolMeta) (*mail.SearchResult, error) {
 		ctx, cancel := withOpTimeout(ctx, deps.Config)
 		defer cancel()
 
@@ -212,7 +227,7 @@ func registerMailTools(srv *mcp.Server, deps Deps) {
 		// Not ReadOnlyHint: mark_as_read=true mutates the message. Repeat
 		// calls with identical arguments converge, so it is idempotent.
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: boolPtr(false), IdempotentHint: true},
-	}, func(ctx context.Context, args getMessageArgs, meta *toolMeta) (any, error) {
+	}, func(ctx context.Context, args getMessageArgs, meta *toolMeta) (*mail.MessageDetail, error) {
 		ctx, cancel := withOpTimeout(ctx, deps.Config)
 		defer cancel()
 
@@ -243,7 +258,7 @@ func registerMailTools(srv *mcp.Server, deps Deps) {
 		Name:        "mail_send_message",
 		Description: "Send an email via iCloud SMTP (STARTTLS). Supports replying in-thread via in_reply_to and references.",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: boolPtr(true), OpenWorldHint: boolPtr(true)},
-	}, func(ctx context.Context, args sendMessageArgs, meta *toolMeta) (any, error) {
+	}, func(ctx context.Context, args sendMessageArgs, meta *toolMeta) (*mail.SendResult, error) {
 		meta.Add(slog.Int("to_count", len(args.To)))
 		meta.Add(slog.Int("cc_count", len(args.Cc)))
 		meta.Add(slog.Int("bcc_count", len(args.Bcc)))
@@ -274,7 +289,7 @@ func registerMailTools(srv *mcp.Server, deps Deps) {
 		Description: "Save a new email draft directly into the iCloud Mail Drafts mailbox.",
 		// Each call creates a new draft; not idempotent.
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: boolPtr(false), OpenWorldHint: boolPtr(false)},
-	}, func(ctx context.Context, args createDraftArgs, meta *toolMeta) (any, error) {
+	}, func(ctx context.Context, args createDraftArgs, meta *toolMeta) (*mail.DraftResult, error) {
 		meta.Add(slog.Int("to_count", len(args.To)))
 		meta.Add(slog.Int("cc_count", len(args.Cc)))
 		meta.Add(slog.Int("bcc_count", len(args.Bcc)))
@@ -304,12 +319,12 @@ func registerMailTools(srv *mcp.Server, deps Deps) {
 		Description: "Update read/unread (seen), flagged/starred, or answered flags on one or more iCloud Mail messages by UID.",
 		// Explicit flag values converge on repeat.
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: boolPtr(false), IdempotentHint: true},
-	}, func(ctx context.Context, args updateFlagsArgs, meta *toolMeta) (any, error) {
+	}, func(ctx context.Context, args updateFlagsArgs, meta *toolMeta) (updateFlagsResult, error) {
 		meta.Add(slog.String("mailbox", mailboxOrDefault(args.Mailbox)))
 		meta.Add(slog.Int("uid_count", len(args.UIDs)))
 
 		if err := checkWritable(deps.Config); err != nil {
-			return nil, err
+			return updateFlagsResult{}, err
 		}
 		ctx, cancel := withOpTimeout(ctx, deps.Config)
 		defer cancel()
@@ -321,9 +336,9 @@ func registerMailTools(srv *mcp.Server, deps Deps) {
 			Flagged:  args.Flagged,
 			Answered: args.Answered,
 		}); err != nil {
-			return nil, err
+			return updateFlagsResult{}, err
 		}
-		return map[string]any{"updated": true, "uids": args.UIDs}, nil
+		return updateFlagsResult{Updated: true, UIDs: args.UIDs}, nil
 	})
 
 	addLoggedTool(srv, deps, &mcp.Tool{
@@ -332,13 +347,13 @@ func registerMailTools(srv *mcp.Server, deps Deps) {
 		// Recoverable move: not destructive. Repeat calls error once the
 		// UIDs are gone, so idempotency is not claimed.
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: boolPtr(false)},
-	}, func(ctx context.Context, args moveMessageArgs, meta *toolMeta) (any, error) {
+	}, func(ctx context.Context, args moveMessageArgs, meta *toolMeta) (moveMessageResult, error) {
 		meta.Add(slog.String("source_mailbox", mailboxOrDefault(args.SourceMailbox)))
 		meta.Add(slog.String("destination_mailbox", args.DestinationMailbox))
 		meta.Add(slog.Int("uid_count", len(args.UIDs)))
 
 		if err := checkWritable(deps.Config); err != nil {
-			return nil, err
+			return moveMessageResult{}, err
 		}
 		ctx, cancel := withOpTimeout(ctx, deps.Config)
 		defer cancel()
@@ -348,12 +363,12 @@ func registerMailTools(srv *mcp.Server, deps Deps) {
 			UIDs:               args.UIDs,
 			DestinationMailbox: args.DestinationMailbox,
 		}); err != nil {
-			return nil, err
+			return moveMessageResult{}, err
 		}
-		return map[string]any{
-			"moved":               true,
-			"uids":                args.UIDs,
-			"destination_mailbox": args.DestinationMailbox,
+		return moveMessageResult{
+			Moved:              true,
+			UIDs:               args.UIDs,
+			DestinationMailbox: args.DestinationMailbox,
 		}, nil
 	})
 
@@ -364,7 +379,7 @@ func registerMailTools(srv *mcp.Server, deps Deps) {
 		// the permanent-capable path governs even though the default is a
 		// recoverable move to Deleted Messages.
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: boolPtr(true)},
-	}, func(ctx context.Context, args deleteMessageArgs, meta *toolMeta) (any, error) {
+	}, func(ctx context.Context, args deleteMessageArgs, meta *toolMeta) (*mail.DeleteResult, error) {
 		meta.Add(slog.String("mailbox", mailboxOrDefault(args.Mailbox)))
 		meta.Add(slog.Int("uid_count", len(args.UIDs)))
 		meta.Add(slog.Bool("permanent", args.Permanent))
@@ -399,7 +414,7 @@ func registerMailTools(srv *mcp.Server, deps Deps) {
 		Name:        "mail_delete_by_filter",
 		Description: "Server-side bulk delete matching a filter (e.g. from a sender) without enumerating UIDs in context. Always call with dry_run=true first to inspect exact total_matched and sender breakdown (including transactional/2FA addresses you can protect via exclude_from), then call with dry_run=false.",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: boolPtr(true)},
-	}, func(ctx context.Context, args deleteByFilterArgs, meta *toolMeta) (any, error) {
+	}, func(ctx context.Context, args deleteByFilterArgs, meta *toolMeta) (*mail.BulkActionResult, error) {
 		meta.Add(slog.String("mailbox", mailboxOrDefault(args.Mailbox)))
 		meta.Add(slog.Bool("dry_run", args.DryRun))
 		meta.Add(slog.Bool("permanent", args.Permanent))
@@ -446,7 +461,7 @@ func registerMailTools(srv *mcp.Server, deps Deps) {
 		Name:        "mail_move_by_filter",
 		Description: "Server-side bulk move matching a filter to destination_mailbox (e.g. archive, trash, junk) without enumerating UIDs in context. Call with dry_run=true first to preview total_matched and sender breakdown.",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: boolPtr(false)},
-	}, func(ctx context.Context, args moveByFilterArgs, meta *toolMeta) (any, error) {
+	}, func(ctx context.Context, args moveByFilterArgs, meta *toolMeta) (*mail.BulkActionResult, error) {
 		meta.Add(slog.String("source_mailbox", mailboxOrDefault(args.SourceMailbox)))
 		meta.Add(slog.String("destination_mailbox", args.DestinationMailbox))
 		meta.Add(slog.Bool("dry_run", args.DryRun))
@@ -494,7 +509,7 @@ func registerMailTools(srv *mcp.Server, deps Deps) {
 		Description: "Automatically unsubscribe from a newsletter using RFC 8058 One-Click POST, RFC 2369 mailto, or safely extracting a manual web link. Supports dry_run and archive_after.",
 		// External side effect (One-Click POST / mailto), not a deletion.
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: boolPtr(false), OpenWorldHint: boolPtr(true)},
-	}, func(ctx context.Context, args unsubscribeArgs, meta *toolMeta) (any, error) {
+	}, func(ctx context.Context, args unsubscribeArgs, meta *toolMeta) (*mail.UnsubscribeResult, error) {
 		meta.Add(slog.String("mailbox", mailboxOrDefault(args.Mailbox)))
 		meta.Add(slog.Bool("dry_run", args.DryRun))
 		meta.Add(slog.Bool("archive_after", args.ArchiveAfter))
