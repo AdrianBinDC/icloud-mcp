@@ -489,6 +489,34 @@ func TestConformanceModernProtocol(t *testing.T) {
 			}
 			return nil
 		}},
+		{"stateless/independent-calls", func() error {
+			// Two independent modern calls on a fresh server, no
+			// Mcp-Session-Id anywhere, must both succeed identically.
+			var first string
+			for _, id := range []any{11, 12} {
+				call := confBody(t, id, "tools/call", confParams(meta, map[string]any{
+					"name":      "mail_list_mailboxes",
+					"arguments": map[string]any{"include_counts": false},
+				}))
+				r := doRaw(t, ts, call, modernHeaders("tools/call", "mail_list_mailboxes"))
+				if err := requireStatus(r, http.StatusOK); err != nil {
+					return err
+				}
+				if r.header.Get("Mcp-Session-Id") != "" {
+					return checkErrf("stateless response set Mcp-Session-Id: %q", r.header.Get("Mcp-Session-Id"))
+				}
+				if isErr, _ := r.result(t)["isError"].(bool); isErr {
+					return checkErrf("tools/call returned isError")
+				}
+				text := fmt.Sprint(r.first(t)["result"])
+				if first == "" {
+					first = text
+				} else if text != first {
+					return checkErrf("independent stateless calls returned different results")
+				}
+			}
+			return nil
+		}},
 		{"auth/missing-token", func() error {
 			r := doRaw(t, ts, listToolsBody, map[string]string{
 				"MCP-Protocol-Version": confVersion,

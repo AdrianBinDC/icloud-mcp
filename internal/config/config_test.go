@@ -18,7 +18,6 @@ func clearConfigEnv(t *testing.T) {
 		"MCP_BIND_HOST",
 		"MCP_HTTP_ADDR",
 		"MCP_AUTH_TOKEN",
-		"MCP_STATELESS",
 		"MCP_LOG_LEVEL",
 		"MCP_LOG_FORMAT",
 		"ICLOUD_READ_ONLY",
@@ -69,9 +68,6 @@ func TestLoadFromEnvDefaults(t *testing.T) {
 	if cfg.ReadOnly || cfg.DisableSend {
 		t.Errorf("expected safety flags false by default, got readOnly=%v disableSend=%v",
 			cfg.ReadOnly, cfg.DisableSend)
-	}
-	if !cfg.Stateless {
-		t.Errorf("Stateless = false, want true by default")
 	}
 }
 
@@ -248,17 +244,17 @@ func TestMCPPortSingleSourceOfTruth(t *testing.T) {
 		}
 	})
 
-	t.Run("MCP_STATELESS can explicitly opt back into stateful mode", func(t *testing.T) {
+	t.Run("legacy MCP_STATELESS is ignored (stateless-only)", func(t *testing.T) {
 		clearConfigEnv(t)
 		t.Setenv("ICLOUD_EMAIL", "alice@icloud.com")
 		t.Setenv("ICLOUD_APP_PASSWORD", "secret")
-		t.Setenv("MCP_STATELESS", "false")
-		cfg, err := LoadFromEnv()
-		if err != nil {
-			t.Fatalf("LoadFromEnv() error: %v", err)
-		}
-		if cfg.Stateless {
-			t.Errorf("Stateless = true, want false when MCP_STATELESS=false")
+		// Even a stateful request (or garbage) must not fail config load:
+		// the server is always stateless.
+		for _, v := range []string{"false", "not-a-bool"} {
+			t.Setenv("MCP_STATELESS", v)
+			if _, err := LoadFromEnv(); err != nil {
+				t.Fatalf("LoadFromEnv() with MCP_STATELESS=%q: unexpected error: %v", v, err)
+			}
 		}
 	})
 

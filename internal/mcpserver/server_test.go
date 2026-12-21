@@ -496,7 +496,6 @@ func setupTestServer(t *testing.T, mutateCfg func(*config.Config)) (*httptest.Se
 		FromEmail:   email,
 		HTTPAddr:    "127.0.0.1:18420",
 		AuthToken:   "test-bearer-token",
-		Stateless:   true,
 		IMAPAddr:    imapAddr,
 		SMTPHost:    "127.0.0.1",
 		SMTPPort:    587,
@@ -1164,7 +1163,6 @@ func TestStatelessSurvivesServerRestart(t *testing.T) {
 			FromEmail:   email,
 			HTTPAddr:    "127.0.0.1:18420",
 			AuthToken:   "test-bearer-token",
-			Stateless:   true,
 			IMAPAddr:    imapAddr,
 			SMTPHost:    "127.0.0.1",
 			SMTPPort:    587,
@@ -1244,7 +1242,6 @@ func TestToolLoggingTelemetryAndNoPIILeakage(t *testing.T) {
 		FromEmail:   email,
 		HTTPAddr:    "127.0.0.1:18420",
 		AuthToken:   "test-bearer-token",
-		Stateless:   true,
 		ReadOnly:    true,
 		IMAPAddr:    imapAddr,
 		SMTPHost:    "127.0.0.1",
@@ -1507,7 +1504,7 @@ func TestToolLoggingTelemetryAndNoPIILeakage(t *testing.T) {
 	}
 }
 
-func TestStatefulSessionToolCallsGetDistinctRequestIDs(t *testing.T) {
+func TestStatelessToolCallsGetDistinctRequestIDs(t *testing.T) {
 	email := "alice@icloud.com"
 	pass := "app-secret"
 	imapAddr := startTestIMAP(t, email, pass)
@@ -1520,7 +1517,6 @@ func TestStatefulSessionToolCallsGetDistinctRequestIDs(t *testing.T) {
 		FromEmail:   email,
 		HTTPAddr:    "127.0.0.1:18420",
 		AuthToken:   "test-bearer-token",
-		Stateless:   false, // Stateful session mode reuses initialize request context in go-sdk.
 		IMAPAddr:    imapAddr,
 		SMTPHost:    "127.0.0.1",
 		SMTPPort:    587,
@@ -1573,7 +1569,7 @@ func TestStatefulSessionToolCallsGetDistinctRequestIDs(t *testing.T) {
 		t.Fatalf("expected 2 tool call request_ids, got %d (%v)\nlogs:\n%s", len(ids), ids, logBuf.String())
 	}
 	if ids[0] == "" || ids[1] == "" || ids[0] == ids[1] {
-		t.Errorf("expected distinct per-call request_ids in stateful mode, got %v", ids)
+		t.Errorf("expected distinct per-call request_ids in stateless mode, got %v", ids)
 	}
 }
 
@@ -1590,7 +1586,6 @@ func TestContactsEndToEndCRUDAndTelemetry(t *testing.T) {
 		FromEmail:   email,
 		HTTPAddr:    "127.0.0.1:18420",
 		AuthToken:   "test-bearer-token",
-		Stateless:   true,
 		IMAPAddr:    imapAddr,
 		SMTPHost:    "127.0.0.1",
 		SMTPPort:    587,

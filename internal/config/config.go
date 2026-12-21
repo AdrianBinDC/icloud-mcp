@@ -37,7 +37,6 @@ type Config struct {
 	Port      int
 	HTTPAddr  string
 	AuthToken string
-	Stateless bool
 	LogLevel  string
 	LogFormat string
 
@@ -128,9 +127,9 @@ func LoadFromEnv() (Config, error) {
 	}
 
 	var err error
-	if cfg.Stateless, err = parseBoolEnv("MCP_STATELESS", true); err != nil {
-		return Config{}, err
-	}
+	// Stateless-only: the 2026-07-28 protocol is stateless, so there is no
+	// MCP_STATELESS option. A legacy MCP_STATELESS value in the environment
+	// is ignored (never parsed) — the server always runs stateless.
 	if cfg.ReadOnly, err = parseBoolEnv("ICLOUD_READ_ONLY", false); err != nil {
 		return Config{}, err
 	}

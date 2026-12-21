@@ -97,9 +97,13 @@ func NewHTTPHandler(deps Deps) http.Handler {
 		func(*http.Request) *mcp.Server {
 			return srv
 		},
+		// Stateless-only: 2026-07-28 is stateless and the SDK rejects modern
+		// requests on a stateful server. EventStore stays nil and
+		// JSONResponse unset (SSE responses allowed).
 		&mcp.StreamableHTTPOptions{
-			Stateless: deps.Config.Stateless,
-			Logger:    deps.Logger,
+			Stateless:                    true,
+			PropagateRequestCancellation: true,
+			Logger:                       deps.Logger,
 		},
 	)
 
