@@ -9,7 +9,7 @@ name: Auto-update branches
 #
 # Update is a merge (not a rebase), preserving the merge-commit stack
 # discipline: child branches stay descendants of the merged parent.
-# If a head has real conflicts with its base, `gh pr update-branch`
+# If a head has real conflicts with its base, the update-branch API
 # fails and the workflow warns instead of failing — update manually.
 
 on:
@@ -52,7 +52,9 @@ jobs:
               continue
             fi
             echo "#$number ($head <- $base): behind by $behind, updating..."
-            if gh pr update-branch "$number" --repo "$repo"; then
+            # The web UI's "Update branch" button is this REST call
+            # (gh pr update-branch does not exist in older gh CLI versions).
+            if gh api -X PUT "repos/$repo/pulls/$number/update-branch" --silent; then
               echo "#$number updated; its CI will re-run on the new push."
             else
               echo "::warning::Failed to update #$number ($head <- $base). Likely a real conflict — update the branch manually."
