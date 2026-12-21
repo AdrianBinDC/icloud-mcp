@@ -127,6 +127,39 @@ func TestBearerAuthWithLoggerDoesNotLeakToken(t *testing.T) {
 	}
 }
 
+func TestOriginGuard(t *testing.T) {
+	guarded := OriginGuard(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	cases := []struct {
+		name       string
+		method     string
+		headers    map[string]string
+		wantStatus int
+	}{
+		{name: "missing Origin (non-browser)", method: http.MethodPost, wantStatus: http.StatusOK},
+		// httptest.NewRequest defaults Host to example.com.
+		{name: "same-origin Origin", method: http.MethodPost, headers: map[string]string{"Origin": "http://example.com"}, wantStatus: http.StatusOK},
+		{name: "cross-origin Origin", method: http.MethodPost, headers: map[string]string{"Origin": "https://evil.example"}, wantStatus: http.StatusForbidden},
+		{name: "cross-site Sec-Fetch-Site", method: http.MethodPost, headers: map[string]string{"Sec-Fetch-Site": "cross-site"}, wantStatus: http.StatusForbidden},
+		{name: "same-origin Sec-Fetch-Site", method: http.MethodPost, headers: map[string]string{"Sec-Fetch-Site": "same-origin"}, wantStatus: http.StatusOK},
+		{name: "safe method ignores Origin", method: http.MethodGet, headers: map[string]string{"Origin": "https://evil.example"}, wantStatus: http.StatusOK},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, "/mcp", nil)
+			for k, v := range tc.headers {
+				req.Header.Set(k, v)
+			}
+			rec := httptest.NewRecorder()
+			guarded.ServeHTTP(rec, req)
+			if rec.Code != tc.wantStatus {
+				t.Errorf("status = %d, want %d", rec.Code, tc.wantStatus)
+			}
+		})
+	}
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {

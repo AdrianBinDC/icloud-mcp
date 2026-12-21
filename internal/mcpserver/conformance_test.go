@@ -34,7 +34,6 @@ const (
 var expectedFail = map[string]string{
 	"tools/list/annotations":       "#25",
 	"tools/list/output-schemas":    "#27/#28/#29",
-	"origin/invalid":               "#24",
 	"tools/call/structured-output": "#27",
 }
 
@@ -485,6 +484,18 @@ func TestConformanceModernProtocol(t *testing.T) {
 				"Origin":               "https://evil.example",
 			})
 			if err := requireStatus(r, http.StatusForbidden); err != nil {
+				return err
+			}
+			return nil
+		}},
+		{"origin/same-origin", func() error {
+			// Same-origin Origin (host matches) proceeds past OriginGuard.
+			r := doRaw(t, ts, listToolsBody, map[string]string{
+				"MCP-Protocol-Version": confVersion,
+				"Mcp-Method":           "tools/list",
+				"Origin":               "http://" + strings.TrimPrefix(ts.URL, "http://"),
+			})
+			if err := requireStatus(r, http.StatusOK); err != nil {
 				return err
 			}
 			return nil

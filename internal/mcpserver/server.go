@@ -109,10 +109,12 @@ func NewHTTPHandler(deps Deps) http.Handler {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", httpx.HealthzHandler(ServerVersion))
-	mux.Handle("/mcp", httpx.RequestLogger(
+	// OriginGuard is outermost: a present-but-invalid Origin gets 403 before
+	// auth runs (missing/same-origin Origins proceed to Bearer auth).
+	mux.Handle("/mcp", httpx.OriginGuard(httpx.RequestLogger(
 		deps.Logger,
 		httpx.BearerAuthWithLogger(deps.Config.AuthToken, deps.Logger, streamable),
-	))
+	)))
 
 	return mux
 }
