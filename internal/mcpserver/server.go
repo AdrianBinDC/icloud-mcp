@@ -129,22 +129,28 @@ func NewHTTPHandler(deps Deps) http.Handler {
 	return mux
 }
 
-func addLoggedTool[In any](
+// addLoggedTool registers fn as a typed tool: the SDK infers an outputSchema
+// from Out and populates structuredContent, while the JSON TextContent
+// mirror below is preserved for clients that ignore structured output.
+// Handlers returning (any, error) get Out=any and no outputSchema; every
+// family converts to a concrete Out in the structured-output PRs.
+func addLoggedTool[In, Out any](
 	srv *mcp.Server,
 	deps Deps,
 	tool *mcp.Tool,
-	fn func(ctx context.Context, args In, meta *toolMeta) (any, error),
+	fn func(ctx context.Context, args In, meta *toolMeta) (Out, error),
 ) {
-	mcp.AddTool(srv, tool, func(ctx context.Context, _ *mcp.CallToolRequest, args In) (*mcp.CallToolResult, any, error) {
+	mcp.AddTool(srv, tool, func(ctx context.Context, _ *mcp.CallToolRequest, args In) (*mcp.CallToolResult, Out, error) {
 		start := time.Now()
 		meta := &toolMeta{}
-		// Always mint a fresh per-tool-call request_id so stateful Streamable HTTP sessions
-		// (where the SDK reuses the initialize request context) don't share one stale ID.
+		// Always mint a fresh per-tool-call request_id (never reuse an
+		// initialize/request-scoped ID from the SDK session).
 		reqID := httpx.NewRequestID()
 		ctx = httpx.WithRequestID(ctx, reqID)
 
 		out, err := fn(ctx, args, meta)
 		durationMs := time.Since(start).Milliseconds()
+		var zero Out
 
 		if err != nil {
 			outcome := "error"
@@ -152,25 +158,27 @@ func addLoggedTool[In any](
 				outcome = "blocked"
 			}
 			logToolCall(deps.Logger, slog.LevelWarn, reqID, tool.Name, outcome, durationMs, 0, err, meta.attrs)
-			return nil, nil, err
+			return nil, zero, err
 		}
 
-		res, respBytes, marshalErr := jsonResultWithSize(out)
+		data, marshalErr := json.Marshal(out)
 		if marshalErr != nil {
 			logToolCall(deps.Logger, slog.LevelError, reqID, tool.Name, "error", durationMs, 0, marshalErr, meta.attrs)
-			return nil, nil, marshalErr
+			return nil, zero, fmt.Errorf("marshal tool result: %w", marshalErr)
 		}
 
-		logToolCall(deps.Logger, slog.LevelInfo, reqID, tool.Name, "ok", durationMs, respBytes, nil, meta.attrs)
-		if respBytes >= largeResponseWarnBytes && deps.Logger != nil {
+		logToolCall(deps.Logger, slog.LevelInfo, reqID, tool.Name, "ok", durationMs, len(data), nil, meta.attrs)
+		if len(data) >= largeResponseWarnBytes && deps.Logger != nil {
 			deps.Logger.Warn("large mcp tool response",
 				"request_id", reqID,
 				"tool", tool.Name,
-				"response_bytes", respBytes,
-				"approx_tokens", respBytes/4,
+				"response_bytes", len(data),
+				"approx_tokens", len(data)/4,
 			)
 		}
-		return res, nil, nil
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: string(data)}},
+		}, out, nil
 	})
 }
 
@@ -210,18 +218,6 @@ func withOpTimeout(ctx context.Context, cfg config.Config) (context.Context, con
 		timeout = config.DefaultOpTimeout
 	}
 	return context.WithTimeout(ctx, timeout)
-}
-
-func jsonResultWithSize(v any) (*mcp.CallToolResult, int, error) {
-	data, err := json.Marshal(v)
-	if err != nil {
-		return nil, 0, fmt.Errorf("marshal tool result: %w", err)
-	}
-	return &mcp.CallToolResult{
-		Content: []mcp.Content{
-			&mcp.TextContent{Text: string(data)},
-		},
-	}, len(data), nil
 }
 
 func checkWritable(cfg config.Config) error {
