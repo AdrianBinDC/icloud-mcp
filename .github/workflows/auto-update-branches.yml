@@ -1,0 +1,60 @@
+name: Auto-update branches
+
+# GitHub fires no event on an open PR when its base branch advances, so a
+# merged predecessor leaves the next PR "behind" until someone clicks
+# "Update branch". This workflow closes that gap: on every push to main
+# (and as a cron backstop for feature-branch bases), it merges each
+# open, non-draft PR's base into its head when the head is behind.
+# The resulting push triggers the normal CI run for that PR.
+#
+# Update is a merge (not a rebase), preserving the merge-commit stack
+# discipline: child branches stay descendants of the merged parent.
+# If a head has real conflicts with its base, `gh pr update-branch`
+# fails and the workflow warns instead of failing — update manually.
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: auto-update-branches
+  cancel-in-progress: false
+
+jobs:
+  update-behind-prs:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Merge base into PRs that are behind
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="${{ github.repository }}"
+          # One JSON row per open, non-draft, same-repo PR.
+          prs=$(gh pr list --state open --limit 100 \
+            --json number,baseRefName,headRefName,isDraft,isCrossRepository \
+            --jq '.[] | select(.isDraft | not) | select(.isCrossRepository | not) | "\(.number) \(.baseRefName) \(.headRefName)"')
+          if [ -z "$prs" ]; then
+            echo "No eligible open PRs."
+            exit 0
+          fi
+          while read -r number base head; do
+            behind=$(gh api "repos/$repo/compare/$base...$head" --jq .behind_by)
+            if [ "$behind" -eq 0 ]; then
+              echo "#$number ($head <- $base): up to date"
+              continue
+            fi
+            echo "#$number ($head <- $base): behind by $behind, updating..."
+            if gh pr update-branch "$number" --repo "$repo"; then
+              echo "#$number updated; its CI will re-run on the new push."
+            else
+              echo "::warning::Failed to update #$number ($head <- $base). Likely a real conflict — update the branch manually."
+            fi
+          done <<< "$prs"
