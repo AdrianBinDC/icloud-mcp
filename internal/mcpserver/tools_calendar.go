@@ -10,6 +10,10 @@ import (
 
 type listCalendarsArgs struct{}
 
+type listCalendarsResult struct {
+	Calendars []calendar.Calendar `json:"calendars"`
+}
+
 type listEventsArgs struct {
 	CalendarPath string `json:"calendar_path,omitempty" jsonschema:"Optional CalDAV calendar path; queries all event calendars if omitted"`
 	Start        string `json:"start,omitempty" jsonschema:"Start of window (RFC3339 or YYYY-MM-DD; defaults to now)"`
@@ -146,26 +150,26 @@ func registerCalendarTools(srv *mcp.Server, deps Deps) {
 		Name:        "calendar_list_calendars",
 		Description: "List all VEVENT-capable Apple iCloud Calendars (excludes scheduling inbox/outbox and legacy VTODO lists).",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
-	}, func(ctx context.Context, _ listCalendarsArgs, meta *toolMeta) (any, error) {
+	}, func(ctx context.Context, _ listCalendarsArgs, meta *toolMeta) (listCalendarsResult, error) {
 		ctx, cancel := withOpTimeout(ctx, deps.Config)
 		defer cancel()
 
 		cals, err := deps.Calendar.ListCalendars(ctx)
 		if err != nil {
-			return nil, err
+			return listCalendarsResult{}, err
 		}
 		if cals == nil {
 			cals = []calendar.Calendar{}
 		}
 		meta.Add(slog.Int("result_count", len(cals)))
-		return map[string]any{"calendars": cals}, nil
+		return listCalendarsResult{Calendars: cals}, nil
 	})
 
 	addLoggedTool(srv, deps, &mcp.Tool{
 		Name:        "calendar_list_events",
 		Description: "Query Apple iCloud Calendar events in a time window with RFC 5545 RRULE/EXDATE/RECURRENCE-ID recurrence expansion into concrete occurrences, optional timezone and limit, and partial-failure warnings.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
-	}, func(ctx context.Context, args listEventsArgs, meta *toolMeta) (any, error) {
+	}, func(ctx context.Context, args listEventsArgs, meta *toolMeta) (*calendar.ListEventsResult, error) {
 		ctx, cancel := withOpTimeout(ctx, deps.Config)
 		defer cancel()
 
@@ -197,7 +201,7 @@ func registerCalendarTools(srv *mcp.Server, deps Deps) {
 		Name:        "calendar_get_event",
 		Description: "Fetch full details of a single iCloud Calendar event by event_path or by calendar_path + uid.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
-	}, func(ctx context.Context, args getEventArgs, meta *toolMeta) (any, error) {
+	}, func(ctx context.Context, args getEventArgs, meta *toolMeta) (*calendar.EventDetail, error) {
 		ctx, cancel := withOpTimeout(ctx, deps.Config)
 		defer cancel()
 
@@ -221,7 +225,7 @@ func registerCalendarTools(srv *mcp.Server, deps Deps) {
 		Description: "Create a new VEVENT in an Apple iCloud Calendar via CalDAV (auto-selects the default writable calendar if calendar_path is omitted).",
 		// Each call creates a new event; not idempotent.
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: boolPtr(false)},
-	}, func(ctx context.Context, args createEventArgs, meta *toolMeta) (any, error) {
+	}, func(ctx context.Context, args createEventArgs, meta *toolMeta) (*calendar.EventDetail, error) {
 		meta.Add(slog.Bool("has_default_calendar", args.CalendarPath == ""))
 		meta.Add(slog.Bool("all_day", args.AllDay))
 		meta.Add(slog.Bool("has_rrule", args.RRule != ""))
@@ -258,7 +262,7 @@ func registerCalendarTools(srv *mcp.Server, deps Deps) {
 		Description: "Non-destructively patch an existing iCloud Calendar event (or a single recurring occurrence via recurrence_id) while preserving Apple-specific properties, supporting ETag locking, and incrementing SEQUENCE.",
 		// Not idempotent: every patch advances SEQUENCE.
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: boolPtr(false)},
-	}, func(ctx context.Context, args updateEventArgs, meta *toolMeta) (any, error) {
+	}, func(ctx context.Context, args updateEventArgs, meta *toolMeta) (*calendar.EventDetail, error) {
 		meta.Add(slog.Int("fields_updated", countUpdatedEventFields(args)))
 		meta.Add(slog.Bool("single_instance", args.RecurrenceID != ""))
 		meta.Add(slog.Bool("has_etag", args.ETag != ""))
@@ -294,7 +298,7 @@ func registerCalendarTools(srv *mcp.Server, deps Deps) {
 		Name:        "calendar_delete_event",
 		Description: "Delete an iCloud Calendar event/series by event_path or uid, or exclude a single recurring occurrence via recurrence_id (EXDATE). Supports dry_run (allowed in read-only mode), ETag locking, and requires delete_series=true before deleting an entire recurring series.",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: boolPtr(true)},
-	}, func(ctx context.Context, args deleteEventArgs, meta *toolMeta) (any, error) {
+	}, func(ctx context.Context, args deleteEventArgs, meta *toolMeta) (*calendar.DeleteEventResult, error) {
 		meta.Add(slog.Bool("dry_run", args.DryRun))
 		meta.Add(slog.Bool("delete_series", args.DeleteSeries))
 		meta.Add(slog.Bool("single_instance", args.RecurrenceID != ""))
@@ -332,7 +336,7 @@ func registerCalendarTools(srv *mcp.Server, deps Deps) {
 		// Recoverable move, but a cross-calendar fallback mints a fresh UID,
 		// so idempotency is not claimed.
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: boolPtr(false)},
-	}, func(ctx context.Context, args moveEventArgs, meta *toolMeta) (any, error) {
+	}, func(ctx context.Context, args moveEventArgs, meta *toolMeta) (*calendar.MoveEventResult, error) {
 		meta.Add(slog.Bool("dry_run", args.DryRun))
 		meta.Add(slog.Bool("has_etag", args.ETag != ""))
 
@@ -363,7 +367,7 @@ func registerCalendarTools(srv *mcp.Server, deps Deps) {
 		Name:        "calendar_delete_calendar",
 		Description: "Delete an entire Apple iCloud Calendar collection and all its events via CalDAV. Call with dry_run=true first (allowed in read-only mode); requires confirm_calendar_name matching the calendar's display name when dry_run=false, and refuses read-only or last-remaining writable calendars.",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: boolPtr(true)},
-	}, func(ctx context.Context, args deleteCalendarArgs, meta *toolMeta) (any, error) {
+	}, func(ctx context.Context, args deleteCalendarArgs, meta *toolMeta) (*calendar.DeleteCalendarResult, error) {
 		meta.Add(slog.Bool("dry_run", args.DryRun))
 		meta.Add(slog.Bool("has_confirm", args.ConfirmCalendarName != ""))
 
@@ -392,7 +396,7 @@ func registerCalendarTools(srv *mcp.Server, deps Deps) {
 		Name:        "calendar_respond_event",
 		Description: "RSVP (accepted, declined, or tentative) to an iCloud Calendar invitation or a single recurring occurrence via recurrence_id by updating your ATTENDEE PARTSTAT.",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: boolPtr(false)},
-	}, func(ctx context.Context, args respondEventArgs, meta *toolMeta) (any, error) {
+	}, func(ctx context.Context, args respondEventArgs, meta *toolMeta) (*calendar.RespondEventResult, error) {
 		meta.Add(slog.Bool("single_instance", args.RecurrenceID != ""))
 		meta.Add(slog.Bool("has_etag", args.ETag != ""))
 

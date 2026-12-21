@@ -691,6 +691,99 @@ func TestConformanceMailStructuredOutput(t *testing.T) {
 	}
 }
 
+// confStructuredResult asserts a tools/call response carries
+// resultType=complete, structuredContent, and a TextContent mirror with
+// identical JSON, returning the structured payload.
+func confStructuredResult(t *testing.T, r confResponse, name string) map[string]any {
+	t.Helper()
+	if r.status != http.StatusOK {
+		t.Fatalf("%s status = %d (body %q)", name, r.status, r.raw)
+	}
+	res := r.result(t)
+	if err := requireResultType(res); err != nil {
+		t.Fatalf("%s: %v", name, err)
+	}
+	structured, ok := res["structuredContent"].(map[string]any)
+	if !ok {
+		t.Fatalf("%s: structuredContent missing or not an object: %q", name, r.raw)
+	}
+	content, _ := res["content"].([]any)
+	if len(content) == 0 {
+		t.Fatalf("%s: missing TextContent mirror", name)
+	}
+	text, _ := content[0].(map[string]any)["text"].(string)
+	var mirrored map[string]any
+	if err := json.Unmarshal([]byte(text), &mirrored); err != nil {
+		t.Fatalf("%s: TextContent mirror not JSON: %v", name, err)
+	}
+	m1, _ := json.Marshal(mirrored)
+	m2, _ := json.Marshal(structured)
+	if string(m1) != string(m2) {
+		t.Fatalf("%s: TextContent mirror differs from structuredContent", name)
+	}
+	return structured
+}
+
+// TestConformanceCalendarStructuredOutput runs a create -> get -> update ->
+// move -> delete sequence against the fake CalDAV backend, asserting
+// schema-valid structuredContent (the SDK validates against the inferred
+// outputSchema) at every step.
+func TestConformanceCalendarStructuredOutput(t *testing.T) {
+	ts, _ := setupTestServer(t, nil)
+	meta := confMeta(confVersion)
+	call := func(id int, name string, args map[string]any) map[string]any {
+		t.Helper()
+		return confStructuredResult(t, doRaw(t, ts, confBody(t, id, "tools/call",
+			confParams(meta, map[string]any{"name": name, "arguments": args})), modernHeaders("tools/call", name)), name)
+	}
+
+	created := call(31, "calendar_create_event", map[string]any{
+		"calendar_path": "/calendars/home/",
+		"summary":       "ZZ-MCP-CONFORMANCE-FAKE Event",
+		"start":         "2026-12-15",
+		"end":           "2026-12-16",
+		"all_day":       true,
+	})
+	eventPath, _ := created["event_path"].(string)
+	if eventPath == "" {
+		t.Fatalf("create: no event_path in %v", created)
+	}
+	uid, _ := created["uid"].(string)
+
+	got := call(32, "calendar_get_event", map[string]any{"event_path": eventPath})
+	if got["uid"] != uid {
+		t.Fatalf("get: uid = %v, want %v", got["uid"], uid)
+	}
+
+	updated := call(33, "calendar_update_event", map[string]any{
+		"event_path": eventPath, "summary": "ZZ-MCP-CONFORMANCE-FAKE Event (updated)",
+	})
+	if updated["summary"] != "ZZ-MCP-CONFORMANCE-FAKE Event (updated)" {
+		t.Fatalf("update: summary = %v", updated["summary"])
+	}
+
+	moved := call(34, "calendar_move_event", map[string]any{
+		"event_path": eventPath, "destination_calendar_path": "/calendars/work/",
+	})
+	destPath, _ := moved["destination_event_path"].(string)
+	if !moved["moved"].(bool) || destPath == "" {
+		t.Fatalf("move: moved=%v destination=%q", moved["moved"], destPath)
+	}
+
+	deleted := call(35, "calendar_delete_event", map[string]any{"event_path": destPath})
+	if !deleted["deleted"].(bool) {
+		t.Fatalf("delete: deleted = %v, want true", deleted["deleted"])
+	}
+
+	// Read-only tools too.
+	if sc := call(36, "calendar_list_calendars", map[string]any{}); sc["calendars"] == nil {
+		t.Fatalf("list_calendars: missing calendars in %v", sc)
+	}
+	if sc := call(37, "calendar_list_events", map[string]any{"start": "2026-12-01", "end": "2026-12-31", "timezone": "UTC"}); sc["events"] == nil {
+		t.Fatalf("list_events: missing events in %v", sc)
+	}
+}
+
 // TestConformanceRateLimit verifies burst+1 raw POSTs against a low-burst
 // server: the first burst are 200, the next is 429 with Retry-After, and
 // /healthz is never throttled.
