@@ -34,9 +34,43 @@ const (
 
 // expectedFail maps check name -> fixing issue. Empty after #30.
 var expectedFail = map[string]string{
-	"tools/list/annotations":       "#25",
 	"tools/list/output-schemas":    "#27/#28/#29",
 	"tools/call/structured-output": "#27",
+}
+
+// expectedAnnotations pins the hint values for every tool. A nil
+// destructive pointer means the tool must not set destructiveHint at all
+// (the SDK default is true, so presence matters).
+var expectedAnnotations = map[string]struct {
+	readOnly, idempotent bool
+	destructive          *bool
+}{
+	"mail_list_mailboxes":         {readOnly: true, idempotent: true},
+	"mail_search_messages":        {readOnly: true, idempotent: true},
+	"mail_get_message":            {idempotent: true, destructive: boolPtr(false)},
+	"mail_send_message":           {destructive: boolPtr(true)},
+	"mail_create_draft":           {destructive: boolPtr(false)},
+	"mail_update_flags":           {idempotent: true, destructive: boolPtr(false)},
+	"mail_move_message":           {destructive: boolPtr(false)},
+	"mail_delete_message":         {destructive: boolPtr(true)},
+	"mail_delete_by_filter":       {destructive: boolPtr(true)},
+	"mail_move_by_filter":         {destructive: boolPtr(false)},
+	"mail_unsubscribe":            {destructive: boolPtr(false)},
+	"calendar_list_calendars":     {readOnly: true, idempotent: true},
+	"calendar_list_events":        {readOnly: true, idempotent: true},
+	"calendar_get_event":          {readOnly: true, idempotent: true},
+	"calendar_create_event":       {destructive: boolPtr(false)},
+	"calendar_update_event":       {destructive: boolPtr(false)},
+	"calendar_delete_event":       {destructive: boolPtr(true)},
+	"calendar_move_event":         {destructive: boolPtr(false)},
+	"calendar_delete_calendar":    {destructive: boolPtr(true)},
+	"calendar_respond_event":      {destructive: boolPtr(false)},
+	"contacts_list_address_books": {readOnly: true, idempotent: true},
+	"contacts_search_contacts":    {readOnly: true, idempotent: true},
+	"contacts_get_contact":        {readOnly: true, idempotent: true},
+	"contacts_create_contact":     {destructive: boolPtr(false)},
+	"contacts_update_contact":     {destructive: boolPtr(false)},
+	"contacts_delete_contact":     {destructive: boolPtr(true)},
 }
 
 func confMeta(version string) map[string]any {
@@ -393,18 +427,35 @@ func TestConformanceModernProtocol(t *testing.T) {
 				return err
 			}
 			tools, _ := r.result(t)["tools"].([]any)
-			if len(tools) != 26 {
-				return checkErrf("tools/list returned %d tools, want 26", len(tools))
+			if len(tools) != len(expectedAnnotations) {
+				return checkErrf("tools/list returned %d tools, want %d", len(tools), len(expectedAnnotations))
 			}
-			var missing []string
 			for _, tv := range tools {
 				tool, _ := tv.(map[string]any)
-				if _, ok := tool["annotations"]; !ok {
-					missing = append(missing, fmt.Sprint(tool["name"]))
+				name, _ := tool["name"].(string)
+				want, ok := expectedAnnotations[name]
+				if !ok {
+					return checkErrf("unexpected tool %q", name)
 				}
-			}
-			if len(missing) > 0 {
-				return checkErrf("tools missing annotations: %s", strings.Join(missing, ", "))
+				ann, _ := tool["annotations"].(map[string]any)
+				if ann == nil {
+					return checkErrf("tool %s missing annotations", name)
+				}
+				if got, _ := ann["readOnlyHint"].(bool); got != want.readOnly {
+					return checkErrf("%s readOnlyHint = %v, want %v", name, got, want.readOnly)
+				}
+				if got, _ := ann["idempotentHint"].(bool); got != want.idempotent {
+					return checkErrf("%s idempotentHint = %v, want %v", name, got, want.idempotent)
+				}
+				gotD, present := ann["destructiveHint"].(bool)
+				switch {
+				case want.destructive == nil && present:
+					return checkErrf("%s destructiveHint present (%v), want unset", name, gotD)
+				case want.destructive != nil && !present:
+					return checkErrf("%s destructiveHint missing, want %v", name, *want.destructive)
+				case want.destructive != nil && gotD != *want.destructive:
+					return checkErrf("%s destructiveHint = %v, want %v", name, gotD, *want.destructive)
+				}
 			}
 			return nil
 		}},
