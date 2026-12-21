@@ -160,6 +160,57 @@ func TestOriginGuard(t *testing.T) {
 	}
 }
 
+func TestRateLimiterBurstAndRefill(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	l := NewRateLimiter(1, 2) // 1 token/sec, burst 2
+	l.now = func() time.Time { return now }
+
+	if ok, _ := l.Allow("127.0.0.1"); !ok {
+		t.Fatal("first request should be allowed")
+	}
+	if ok, _ := l.Allow("127.0.0.1"); !ok {
+		t.Fatal("burst request should be allowed")
+	}
+	if ok, retryAfter := l.Allow("127.0.0.1"); ok || retryAfter != 1 {
+		t.Fatalf("third request: ok=%v retryAfter=%d, want false/1", ok, retryAfter)
+	}
+	// A different client IP has its own bucket.
+	if ok, _ := l.Allow("127.0.0.2"); !ok {
+		t.Fatal("other IP should be allowed")
+	}
+	// Refill after one second.
+	now = now.Add(time.Second)
+	if ok, _ := l.Allow("127.0.0.1"); !ok {
+		t.Fatal("request after refill should be allowed")
+	}
+	if NewRateLimiter(0, 5) != nil || NewRateLimiter(5, 0) != nil {
+		t.Fatal("non-positive rps/burst must disable the limiter (nil)")
+	}
+}
+
+func TestRateLimitMiddleware(t *testing.T) {
+	guarded := RateLimitMiddleware(NewRateLimiter(1, 1), nil, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	rec := httptest.NewRecorder()
+	guarded.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("first status = %d, want 200", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	guarded.ServeHTTP(rec, req)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("second status = %d, want 429", rec.Code)
+	}
+	if rec.Header().Get("Retry-After") == "" {
+		t.Error("429 response missing Retry-After header")
+	}
+	if RateLimitMiddleware(nil, nil, guarded) == nil {
+		t.Error("nil limiter must pass through to next handler")
+	}
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {

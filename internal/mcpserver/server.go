@@ -111,9 +111,19 @@ func NewHTTPHandler(deps Deps) http.Handler {
 	mux.HandleFunc("GET /healthz", httpx.HealthzHandler(ServerVersion))
 	// OriginGuard is outermost: a present-but-invalid Origin gets 403 before
 	// auth runs (missing/same-origin Origins proceed to Bearer auth).
+	// Rate limiting wraps /mcp only (never /healthz). Hand-built Config
+	// values with zero rate-limit fields get the config defaults.
+	rps, burst := deps.Config.RateLimitRPS, deps.Config.RateLimitBurst
+	if rps <= 0 {
+		rps = config.DefaultRateLimitRPS
+	}
+	if burst <= 0 {
+		burst = config.DefaultRateLimitBurst
+	}
 	mux.Handle("/mcp", httpx.OriginGuard(httpx.RequestLogger(
 		deps.Logger,
-		httpx.BearerAuthWithLogger(deps.Config.AuthToken, deps.Logger, streamable),
+		httpx.RateLimitMiddleware(httpx.NewRateLimiter(rps, burst), deps.Logger,
+			httpx.BearerAuthWithLogger(deps.Config.AuthToken, deps.Logger, streamable)),
 	)))
 
 	return mux

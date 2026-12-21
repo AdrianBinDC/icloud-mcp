@@ -63,6 +63,9 @@ jobs:
 
   build:
     name: Build
+    # Lint is cheap; gate the expensive jobs on it so a formatting/lint
+    # failure short-circuits instead of burning build/docker minutes.
+    needs: lint
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -82,6 +85,7 @@ jobs:
 
   docker-build:
     name: Docker Build
+    needs: lint
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
