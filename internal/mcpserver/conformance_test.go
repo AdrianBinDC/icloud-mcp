@@ -11,7 +11,9 @@ package mcpserver
 // zero-expected-fail gate).
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -30,8 +32,6 @@ const (
 
 // expectedFail maps check name -> fixing issue. Empty after #30.
 var expectedFail = map[string]string{
-	"discover/server-options":      "#22",
-	"tools/list/cache-hints":       "#22",
 	"tools/list/annotations":       "#25",
 	"tools/list/output-schemas":    "#27/#28/#29",
 	"origin/invalid":               "#24",
@@ -545,4 +545,61 @@ func TestConformancePerfBaseline(t *testing.T) {
 	}
 	probe(t, 1, "server/discover")
 	probe(t, 2, "tools/list")
+}
+
+// TestConformanceSubscriptionsListenAck verifies that a subscriptions/listen
+// requesting toolsListChanged is acknowledged first with the field omitted
+// (the tool set is static and listChanged is false) and subscriptionId set.
+func TestConformanceSubscriptionsListenAck(t *testing.T) {
+	ts, _ := setupTestServer(t, nil)
+	body := confBody(t, 42, "subscriptions/listen", confParams(confMeta(confVersion), map[string]any{
+		"notifications": map[string]any{"toolsListChanged": true},
+	}))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/mcp", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("build listen request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("Authorization", "Bearer "+confToken)
+	req.Header.Set("MCP-Protocol-Version", confVersion)
+	req.Header.Set("Mcp-Method", "subscriptions/listen")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("subscriptions/listen: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("subscriptions/listen status = %d, want 200 (body %q)", resp.StatusCode, raw)
+	}
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if after, ok := strings.CutPrefix(line, "data: "); ok {
+			var msg map[string]any
+			if err := json.Unmarshal([]byte(after), &msg); err != nil {
+				t.Fatalf("decode SSE event: %v", err)
+			}
+			if msg["method"] != "notifications/subscriptions/acknowledged" {
+				t.Fatalf("first event method = %v, want notifications/subscriptions/acknowledged", msg["method"])
+			}
+			params, _ := msg["params"].(map[string]any)
+			if params == nil {
+				t.Fatalf("ack missing params: %v", msg)
+			}
+			if got, _ := params["_meta"].(map[string]any)["io.modelcontextprotocol/subscriptionId"].(float64); got != 42 {
+				t.Fatalf("ack subscriptionId = %v, want 42", params["_meta"])
+			}
+			notifs, _ := params["notifications"].(map[string]any)
+			if _, present := notifs["toolsListChanged"]; present {
+				t.Fatalf("ack must omit toolsListChanged (listChanged=false), got %v", notifs)
+			}
+			return
+		}
+	}
+	t.Fatal("no SSE data event on subscriptions/listen stream")
 }

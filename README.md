@@ -2,6 +2,8 @@
 
 > **Your Apple iCloud Mail, Calendar, and Contacts — natively on Linux, in a 14 MB Go container, over Streamable HTTP MCP.**
 
+**Protocol:** Streamable HTTP (stateless), dual-era — protocol versions `2026-07-28`, `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05`. Modern clients negotiate via `server/discover`; `tools/list` and `server/discover` carry cache hints (`ttlMs: 300000`, `cacheScope: "public"`).
+
 `icloud-mcp` gives AI agents like **Hermes**, Claude, and any MCP-compatible client fast, secure, always-on access to your Apple iCloud account using open standards (**IMAP/SMTP**, **CalDAV**, **CardDAV**) and an **Apple App-Specific Password** — **no macOS, no AppleScript, and no headless browser required.**
 
 ---

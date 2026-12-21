@@ -57,7 +57,29 @@ func NewServer(deps Deps) *mcp.Server {
 	srv := mcp.NewServer(&mcp.Implementation{
 		Name:    ServerName,
 		Version: ServerVersion,
-	}, nil)
+	}, &mcp.ServerOptions{
+		Instructions: "Apple iCloud Mail (11 tools), Calendar (9 tools), and Contacts (6 tools) over Streamable HTTP. " +
+			"Mutating tools are blocked server-side when ICLOUD_READ_ONLY is enabled; sends (mail_send_message and mailto: unsubscribe) are additionally blocked when ICLOUD_DISABLE_SEND is enabled. " +
+			"Prefer dry_run previews for destructive operations. This server exposes tools only: no resources, prompts, or extensions.",
+		// Explicit tools-only capabilities: the tool set is static, so
+		// listChanged is false, and no deprecated logging capability is
+		// advertised (the nil-options SDK default advertises logging: {}).
+		Capabilities: &mcp.ServerCapabilities{
+			Tools: &mcp.ToolCapabilities{ListChanged: false},
+		},
+		// Pin every SDK protocol version explicitly (dual-era) so a future
+		// SDK default change cannot silently drop a version.
+		SupportedProtocolVersions: mcp.SupportedProtocolVersions(),
+		// SetCacheable is only consulted for server/discover and the list
+		// methods (this server registers no prompts/resources, so the only
+		// cacheable results are discover and tools/list). The tool list is
+		// identical for every caller (single shared token, no per-user
+		// filtering), so the hints are public.
+		SetCacheable: func(_ context.Context, _ mcp.Request, c *mcp.Cacheable) {
+			c.TTLMs = 300_000
+			c.CacheScope = "public"
+		},
+	})
 
 	registerMailTools(srv, deps)
 	registerCalendarTools(srv, deps)
