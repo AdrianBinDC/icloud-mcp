@@ -10,6 +10,10 @@ import (
 
 type listAddressBooksArgs struct{}
 
+type listAddressBooksResult struct {
+	AddressBooks []contacts.AddressBook `json:"address_books"`
+}
+
 type searchContactsArgs struct {
 	Query           string `json:"query,omitempty" jsonschema:"Optional multi-token search text (case-insensitive across name, email, org, title, address, URL, categories, nickname, note, and phone digits)"`
 	AddressBookPath string `json:"address_book_path,omitempty" jsonschema:"Optional CardDAV address book path; searches all address books if omitted"`
@@ -167,20 +171,20 @@ func registerContactsTools(srv *mcp.Server, deps Deps) {
 			ReadOnlyHint:   true,
 			IdempotentHint: true,
 		},
-	}, func(ctx context.Context, _ listAddressBooksArgs, meta *toolMeta) (any, error) {
+	}, func(ctx context.Context, _ listAddressBooksArgs, meta *toolMeta) (listAddressBooksResult, error) {
 		ctx, cancel := withOpTimeout(ctx, deps.Config)
 		defer cancel()
 
 		books, err := deps.Contacts.ListAddressBooks(ctx)
 		if err != nil {
 			recordContactsError(meta, err)
-			return nil, err
+			return listAddressBooksResult{}, err
 		}
 		if books == nil {
 			books = []contacts.AddressBook{}
 		}
 		meta.Add(slog.Int("result_count", len(books)))
-		return map[string]any{"address_books": books}, nil
+		return listAddressBooksResult{AddressBooks: books}, nil
 	})
 
 	addLoggedTool(srv, deps, &mcp.Tool{
@@ -190,7 +194,7 @@ func registerContactsTools(srv *mcp.Server, deps Deps) {
 			ReadOnlyHint:   true,
 			IdempotentHint: true,
 		},
-	}, func(ctx context.Context, args searchContactsArgs, meta *toolMeta) (any, error) {
+	}, func(ctx context.Context, args searchContactsArgs, meta *toolMeta) (*contacts.SearchContactsResult, error) {
 		ctx, cancel := withOpTimeout(ctx, deps.Config)
 		defer cancel()
 
@@ -228,7 +232,7 @@ func registerContactsTools(srv *mcp.Server, deps Deps) {
 			ReadOnlyHint:   true,
 			IdempotentHint: true,
 		},
-	}, func(ctx context.Context, args getContactArgs, meta *toolMeta) (any, error) {
+	}, func(ctx context.Context, args getContactArgs, meta *toolMeta) (*contacts.ContactDetail, error) {
 		ctx, cancel := withOpTimeout(ctx, deps.Config)
 		defer cancel()
 
@@ -255,7 +259,7 @@ func registerContactsTools(srv *mcp.Server, deps Deps) {
 		Annotations: &mcp.ToolAnnotations{
 			DestructiveHint: boolPtr(false),
 		},
-	}, func(ctx context.Context, args createContactArgs, meta *toolMeta) (any, error) {
+	}, func(ctx context.Context, args createContactArgs, meta *toolMeta) (*contacts.ContactDetail, error) {
 		meta.Add(slog.Int("email_count", len(args.Emails)))
 		meta.Add(slog.Int("phone_count", len(args.Phones)))
 		meta.Add(slog.Int("address_count", len(args.Addresses)))
@@ -298,7 +302,7 @@ func registerContactsTools(srv *mcp.Server, deps Deps) {
 		Annotations: &mcp.ToolAnnotations{
 			DestructiveHint: boolPtr(false),
 		},
-	}, func(ctx context.Context, args updateContactArgs, meta *toolMeta) (any, error) {
+	}, func(ctx context.Context, args updateContactArgs, meta *toolMeta) (*contacts.ContactDetail, error) {
 		meta.Add(slog.Int("fields_updated", countUpdatedContactFields(args)))
 		meta.Add(slog.Bool("has_etag", args.ETag != ""))
 		meta.Add(slog.Bool("dry_run", args.DryRun))
@@ -345,7 +349,7 @@ func registerContactsTools(srv *mcp.Server, deps Deps) {
 		Annotations: &mcp.ToolAnnotations{
 			DestructiveHint: boolPtr(true),
 		},
-	}, func(ctx context.Context, args deleteContactArgs, meta *toolMeta) (any, error) {
+	}, func(ctx context.Context, args deleteContactArgs, meta *toolMeta) (*contacts.DeleteContactResult, error) {
 		meta.Add(slog.Bool("dry_run", args.DryRun))
 		meta.Add(slog.Bool("by_uid", args.ContactPath == "" && args.UID != ""))
 		meta.Add(slog.Bool("has_etag", args.ETag != ""))
