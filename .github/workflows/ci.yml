@@ -3,8 +3,9 @@ name: CI
 on:
   push:
     branches: [main]
+  # No branch filter: stacked PRs (base = previous feature branch, per the
+  # MCP 2026-07-28 epic) must also run CI on their own base.
   pull_request:
-    branches: [main]
 
 permissions:
   contents: read
