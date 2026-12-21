@@ -33,9 +33,9 @@ const (
 )
 
 // expectedFail maps check name -> fixing issue. Empty after #30.
-var expectedFail = map[string]string{
-	"tools/list/output-schemas": "#27/#28/#29",
-}
+// No expected-fail entries remain: every gap in the plan's gap table maps to
+// a passing check below (final gate #30).
+var expectedFail = map[string]string{}
 
 // expectedAnnotations pins the hint values for every tool. A nil
 // destructive pointer means the tool must not set destructiveHint at all
@@ -781,6 +781,65 @@ func TestConformanceCalendarStructuredOutput(t *testing.T) {
 	}
 	if sc := call(37, "calendar_list_events", map[string]any{"start": "2026-12-01", "end": "2026-12-31", "timezone": "UTC"}); sc["events"] == nil {
 		t.Fatalf("list_events: missing events in %v", sc)
+	}
+}
+
+// TestConformanceContactsStructuredOutput runs create -> search -> update ->
+// delete against the fake CardDAV backend, asserting structuredContent at
+// every step and that the update preserves untouched fields.
+func TestConformanceContactsStructuredOutput(t *testing.T) {
+	ts, _ := setupTestServer(t, nil)
+	meta := confMeta(confVersion)
+	call := func(id int, name string, args map[string]any) map[string]any {
+		t.Helper()
+		return confStructuredResult(t, doRaw(t, ts, confBody(t, id, "tools/call",
+			confParams(meta, map[string]any{"name": name, "arguments": args})), modernHeaders("tools/call", name)), name)
+	}
+
+	created := call(41, "contacts_create_contact", map[string]any{
+		"given_name":  "ZZ",
+		"family_name": "MCP-CONFORMANCE-FAKE",
+		"emails":      []map[string]any{{"type": "WORK", "value": "zz-conformance-fake@example.invalid"}},
+	})
+	contactPath, _ := created["contact_path"].(string)
+	etag, _ := created["etag"].(string)
+	if contactPath == "" || etag == "" {
+		t.Fatalf("create: missing contact_path/etag in %v", created)
+	}
+	if created["full_name"] != "ZZ MCP-CONFORMANCE-FAKE" {
+		t.Fatalf("create: full_name = %v", created["full_name"])
+	}
+
+	found := call(42, "contacts_search_contacts", map[string]any{"query": "zz-conformance-fake@example.invalid", "limit": 10})
+	contactsList, _ := found["contacts"].([]any)
+	if len(contactsList) != 1 {
+		t.Fatalf("search: %d matches, want 1 (%v)", len(contactsList), found)
+	}
+
+	updated := call(43, "contacts_update_contact", map[string]any{
+		"contact_path": contactPath, "etag": etag, "title": "Conformance Probe",
+	})
+	if updated["title"] != "Conformance Probe" {
+		t.Fatalf("update: title = %v", updated["title"])
+	}
+	emails, _ := updated["emails"].([]any)
+	if len(emails) != 1 {
+		t.Fatalf("update must preserve untouched emails, got %v", updated["emails"])
+	}
+
+	got := call(44, "contacts_get_contact", map[string]any{"contact_path": contactPath})
+	if got["title"] != "Conformance Probe" {
+		t.Fatalf("get: title = %v", got["title"])
+	}
+
+	deleted := call(45, "contacts_delete_contact", map[string]any{
+		"contact_path": contactPath, "confirm_name": "ZZ MCP-CONFORMANCE-FAKE",
+	})
+	if !deleted["deleted"].(bool) {
+		t.Fatalf("delete: deleted = %v, want true", deleted["deleted"])
+	}
+	if sc := call(46, "contacts_list_address_books", map[string]any{}); sc["address_books"] == nil {
+		t.Fatalf("list_address_books: missing address_books in %v", sc)
 	}
 }
 
