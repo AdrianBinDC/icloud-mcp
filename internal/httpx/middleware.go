@@ -124,6 +124,16 @@ func (sr *statusRecorder) Unwrap() http.ResponseWriter {
 	return sr.ResponseWriter
 }
 
+// OriginGuard validates the Origin header on unsafe (non-GET/HEAD/OPTIONS)
+// requests: a present Origin whose host does not match the request Host is
+// rejected with 403. Requests with no Origin (non-browser clients) and
+// same-origin requests pass through. This is the stdlib
+// CrossOriginProtection the go-sdk recommends wrapping the Streamable HTTP
+// handler with instead of its deprecated CrossOriginProtection option.
+func OriginGuard(next http.Handler) http.Handler {
+	return http.NewCrossOriginProtection().Handler(next)
+}
+
 // RequestLogger logs basic request metadata and response byte count without logging sensitive headers or bodies.
 func RequestLogger(logger *slog.Logger, next http.Handler) http.Handler {
 	if logger == nil {

@@ -119,6 +119,12 @@ hermes gateway restart   # if running the Hermes messaging gateway so it picks u
 
 ---
 
+## 🔐 Authentication Model
+
+`icloud-mcp` uses a **custom static Bearer token** (`MCP_AUTH_TOKEN`), not OAuth. Authorization is optional in the MCP authorization spec and custom strategies are allowed, so no OAuth Protected Resource Metadata endpoint is served and clients must not expect a `resource_metadata`/`scope` challenge: unauthenticated requests to `/mcp` get `401` with `WWW-Authenticate: Bearer`. Send the token as `Authorization: Bearer <MCP_AUTH_TOKEN>` on every `/mcp` request ( `/healthz` is unauthenticated). Requests with a present-but-invalid `Origin` header are rejected with `403` before auth runs; non-browser clients send no `Origin` and are unaffected. Keep the token secret — it is the only credential MCP clients ever see; your Apple App-Specific Password never leaves the server.
+
+---
+
 ## ⚙️ Configuration & Safety Switches
 
 | Variable | Required | Default | Description |
