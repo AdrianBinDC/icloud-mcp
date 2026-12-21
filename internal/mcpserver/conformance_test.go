@@ -638,6 +638,37 @@ func TestConformancePerfBaseline(t *testing.T) {
 	probe(t, 2, "tools/list")
 }
 
+// TestConformancePerfToolCalls logs the median of one representative
+// tools/call per family (10 iterations each) for final-gate comparison
+// against the #21 trunk baseline. Floors: 500 ms per affected tool call.
+func TestConformancePerfToolCalls(t *testing.T) {
+	ts, _ := setupTestServer(t, nil)
+	meta := confMeta(confVersion)
+	probes := []struct {
+		name string
+		args map[string]any
+	}{
+		{"mail_list_mailboxes", map[string]any{"include_counts": false}},
+		{"calendar_list_events", map[string]any{"start": "2026-12-01", "end": "2026-12-31", "timezone": "UTC"}},
+		{"contacts_search_contacts", map[string]any{"query": "", "limit": 10}},
+	}
+	for _, p := range probes {
+		var durations []time.Duration
+		for range 10 {
+			start := time.Now()
+			r := doRaw(t, ts, confBody(t, 50, "tools/call", confParams(meta, map[string]any{
+				"name": p.name, "arguments": p.args,
+			})), modernHeaders("tools/call", p.name))
+			if r.status != http.StatusOK {
+				t.Fatalf("%s status = %d (body %q)", p.name, r.status, r.raw)
+			}
+			durations = append(durations, time.Since(start))
+		}
+		slices.Sort(durations)
+		t.Logf("perf %s median=%v min=%v max=%v (n=10)", p.name, durations[len(durations)/2], durations[0], durations[len(durations)-1])
+	}
+}
+
 // TestConformanceMailStructuredOutput validates structuredContent + the
 // TextContent JSON mirror for representative mail tools against the fake
 // IMAP backend.
