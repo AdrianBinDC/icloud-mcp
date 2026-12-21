@@ -23,6 +23,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/AdrianBinDC/icloud-mcp/internal/config"
 )
 
 const (
@@ -584,6 +586,40 @@ func TestConformancePerfBaseline(t *testing.T) {
 	}
 	probe(t, 1, "server/discover")
 	probe(t, 2, "tools/list")
+}
+
+// TestConformanceRateLimit verifies burst+1 raw POSTs against a low-burst
+// server: the first burst are 200, the next is 429 with Retry-After, and
+// /healthz is never throttled.
+func TestConformanceRateLimit(t *testing.T) {
+	ts, _ := setupTestServer(t, func(cfg *config.Config) {
+		cfg.RateLimitRPS = 1
+		cfg.RateLimitBurst = 2
+	})
+	meta := confMeta(confVersion)
+	for i := 1; i <= 2; i++ {
+		r := doRaw(t, ts, confBody(t, i, "tools/list", confParams(meta, nil)), modernHeaders("tools/list", ""))
+		if r.status != http.StatusOK {
+			t.Fatalf("request %d status = %d, want 200 (body %q)", i, r.status, r.raw)
+		}
+	}
+	r := doRaw(t, ts, confBody(t, 3, "tools/list", confParams(meta, nil)), modernHeaders("tools/list", ""))
+	if r.status != http.StatusTooManyRequests {
+		t.Fatalf("burst+1 status = %d, want 429 (body %q)", r.status, r.raw)
+	}
+	if r.header.Get("Retry-After") == "" {
+		t.Fatal("429 response missing Retry-After header")
+	}
+	for range 5 {
+		resp, err := http.Get(ts.URL + "/healthz")
+		if err != nil {
+			t.Fatalf("healthz: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("healthz status = %d, want 200 (healthz must not be rate-limited)", resp.StatusCode)
+		}
+	}
 }
 
 // TestConformanceSubscriptionsListenAck verifies that a subscriptions/listen

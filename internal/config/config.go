@@ -24,6 +24,10 @@ const (
 	DefaultCalDAVURL  = "https://caldav.icloud.com"
 	DefaultCardDAVURL = "https://contacts.icloud.com"
 	DefaultOpTimeout  = 30 * time.Second
+	// Per-client-IP token bucket for /mcp. Burst is large enough that
+	// ordinary client bursts are never throttled.
+	DefaultRateLimitRPS   = 20.0
+	DefaultRateLimitBurst = 100
 )
 
 // Config holds runtime configuration for the iCloud MCP server.
@@ -39,6 +43,9 @@ type Config struct {
 	AuthToken string
 	LogLevel  string
 	LogFormat string
+
+	RateLimitRPS   float64
+	RateLimitBurst int
 
 	ReadOnly    bool
 	DisableSend bool
@@ -73,21 +80,23 @@ func LoadWithEnvFiles(files ...string) (Config, error) {
 // LoadFromEnv parses and validates configuration strictly from current process environment variables.
 func LoadFromEnv() (Config, error) {
 	cfg := Config{
-		Email:       strings.TrimSpace(os.Getenv("ICLOUD_EMAIL")),
-		AppPassword: strings.TrimSpace(os.Getenv("ICLOUD_APP_PASSWORD")),
-		FromEmail:   strings.TrimSpace(os.Getenv("ICLOUD_FROM_EMAIL")),
-		FromName:    strings.TrimSpace(os.Getenv("ICLOUD_FROM_NAME")),
-		BindHost:    envOrDefault("MCP_BIND_HOST", DefaultBindHost),
-		Port:        DefaultPort,
-		AuthToken:   strings.TrimSpace(os.Getenv("MCP_AUTH_TOKEN")),
-		LogLevel:    strings.ToLower(envOrDefault("MCP_LOG_LEVEL", DefaultLogLevel)),
-		LogFormat:   strings.ToLower(envOrDefault("MCP_LOG_FORMAT", DefaultLogFormat)),
-		IMAPAddr:    envOrDefault("ICLOUD_IMAP_ADDR", DefaultIMAPAddr),
-		SMTPHost:    envOrDefault("ICLOUD_SMTP_HOST", DefaultSMTPHost),
-		SMTPPort:    DefaultSMTPPort,
-		CalDAVURL:   envOrDefault("ICLOUD_CALDAV_URL", DefaultCalDAVURL),
-		CardDAVURL:  envOrDefault("ICLOUD_CARDDAV_URL", DefaultCardDAVURL),
-		OpTimeout:   DefaultOpTimeout,
+		Email:          strings.TrimSpace(os.Getenv("ICLOUD_EMAIL")),
+		AppPassword:    strings.TrimSpace(os.Getenv("ICLOUD_APP_PASSWORD")),
+		FromEmail:      strings.TrimSpace(os.Getenv("ICLOUD_FROM_EMAIL")),
+		FromName:       strings.TrimSpace(os.Getenv("ICLOUD_FROM_NAME")),
+		BindHost:       envOrDefault("MCP_BIND_HOST", DefaultBindHost),
+		Port:           DefaultPort,
+		AuthToken:      strings.TrimSpace(os.Getenv("MCP_AUTH_TOKEN")),
+		LogLevel:       strings.ToLower(envOrDefault("MCP_LOG_LEVEL", DefaultLogLevel)),
+		LogFormat:      strings.ToLower(envOrDefault("MCP_LOG_FORMAT", DefaultLogFormat)),
+		IMAPAddr:       envOrDefault("ICLOUD_IMAP_ADDR", DefaultIMAPAddr),
+		SMTPHost:       envOrDefault("ICLOUD_SMTP_HOST", DefaultSMTPHost),
+		SMTPPort:       DefaultSMTPPort,
+		CalDAVURL:      envOrDefault("ICLOUD_CALDAV_URL", DefaultCalDAVURL),
+		CardDAVURL:     envOrDefault("ICLOUD_CARDDAV_URL", DefaultCardDAVURL),
+		OpTimeout:      DefaultOpTimeout,
+		RateLimitRPS:   DefaultRateLimitRPS,
+		RateLimitBurst: DefaultRateLimitBurst,
 	}
 
 	rawMCPPort := strings.TrimSpace(os.Getenv("MCP_PORT"))
@@ -143,6 +152,21 @@ func LoadFromEnv() (Config, error) {
 			return Config{}, fmt.Errorf("invalid ICLOUD_SMTP_PORT %q: must be 1-65535", rawPort)
 		}
 		cfg.SMTPPort = port
+	}
+
+	if rawRPS := strings.TrimSpace(os.Getenv("MCP_RATE_LIMIT_RPS")); rawRPS != "" {
+		rps, err := strconv.ParseFloat(rawRPS, 64)
+		if err != nil || rps <= 0 {
+			return Config{}, fmt.Errorf("invalid MCP_RATE_LIMIT_RPS %q: must be a positive number", rawRPS)
+		}
+		cfg.RateLimitRPS = rps
+	}
+	if rawBurst := strings.TrimSpace(os.Getenv("MCP_RATE_LIMIT_BURST")); rawBurst != "" {
+		burst, err := strconv.Atoi(rawBurst)
+		if err != nil || burst <= 0 {
+			return Config{}, fmt.Errorf("invalid MCP_RATE_LIMIT_BURST %q: must be a positive integer", rawBurst)
+		}
+		cfg.RateLimitBurst = burst
 	}
 
 	if rawTimeout := strings.TrimSpace(os.Getenv("ICLOUD_OP_TIMEOUT")); rawTimeout != "" {

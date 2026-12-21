@@ -20,6 +20,8 @@ func clearConfigEnv(t *testing.T) {
 		"MCP_AUTH_TOKEN",
 		"MCP_LOG_LEVEL",
 		"MCP_LOG_FORMAT",
+		"MCP_RATE_LIMIT_RPS",
+		"MCP_RATE_LIMIT_BURST",
 		"ICLOUD_READ_ONLY",
 		"ICLOUD_DISABLE_SEND",
 		"ICLOUD_IMAP_ADDR",
@@ -68,6 +70,10 @@ func TestLoadFromEnvDefaults(t *testing.T) {
 	if cfg.ReadOnly || cfg.DisableSend {
 		t.Errorf("expected safety flags false by default, got readOnly=%v disableSend=%v",
 			cfg.ReadOnly, cfg.DisableSend)
+	}
+	if cfg.RateLimitRPS != DefaultRateLimitRPS || cfg.RateLimitBurst != DefaultRateLimitBurst {
+		t.Errorf("rate limit defaults = %v/%d, want %v/%d",
+			cfg.RateLimitRPS, cfg.RateLimitBurst, DefaultRateLimitRPS, DefaultRateLimitBurst)
 	}
 }
 
@@ -241,6 +247,28 @@ func TestMCPPortSingleSourceOfTruth(t *testing.T) {
 		t.Setenv("MCP_PORT", "99999")
 		if _, err := LoadFromEnv(); err == nil {
 			t.Fatal("expected error for invalid MCP_PORT")
+		}
+	})
+
+	t.Run("rate limit env parsing", func(t *testing.T) {
+		clearConfigEnv(t)
+		t.Setenv("ICLOUD_EMAIL", "alice@icloud.com")
+		t.Setenv("ICLOUD_APP_PASSWORD", "secret")
+		t.Setenv("MCP_RATE_LIMIT_RPS", "5.5")
+		t.Setenv("MCP_RATE_LIMIT_BURST", "10")
+		cfg, err := LoadFromEnv()
+		if err != nil {
+			t.Fatalf("LoadFromEnv() error: %v", err)
+		}
+		if cfg.RateLimitRPS != 5.5 || cfg.RateLimitBurst != 10 {
+			t.Errorf("rate limit = %v/%d, want 5.5/10", cfg.RateLimitRPS, cfg.RateLimitBurst)
+		}
+		for _, kv := range [][2]string{{"MCP_RATE_LIMIT_RPS", "0"}, {"MCP_RATE_LIMIT_RPS", "fast"}, {"MCP_RATE_LIMIT_BURST", "-1"}, {"MCP_RATE_LIMIT_BURST", "1.5"}} {
+			t.Setenv(kv[0], kv[1])
+			if _, err := LoadFromEnv(); err == nil {
+				t.Errorf("expected error for %s=%q", kv[0], kv[1])
+			}
+			t.Setenv(kv[0], "")
 		}
 	})
 
