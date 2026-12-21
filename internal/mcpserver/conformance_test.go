@@ -1,0 +1,548 @@
+package mcpserver
+
+// Raw-wire conformance harness for the 2026-07-28 protocol revision.
+//
+// Every probe below POSTs hand-built JSON-RPC bodies to /mcp over HTTP —
+// no SDK client — so header, _meta, status-code, resultType, and cache-hint
+// regressions are visible. Checks that fail on the current server are
+// recorded in expectedFail with a pointer to the fixing issue; an
+// expected-fail check that starts passing fails the test, so the marker
+// must be removed in the same PR that fixes the gap (see #30 for the
+// zero-expected-fail gate).
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+const (
+	confVersion = "2026-07-28"
+	confToken   = "test-bearer-token"
+)
+
+// expectedFail maps check name -> fixing issue. Empty after #30.
+var expectedFail = map[string]string{
+	"discover/server-options":      "#22",
+	"tools/list/cache-hints":       "#22",
+	"tools/list/annotations":       "#25",
+	"tools/list/output-schemas":    "#27/#28/#29",
+	"origin/invalid":               "#24",
+	"tools/call/structured-output": "#27",
+}
+
+func confMeta(version string) map[string]any {
+	return map[string]any{
+		"io.modelcontextprotocol/protocolVersion":    version,
+		"io.modelcontextprotocol/clientInfo":         map[string]any{"name": "conformance-probe", "version": "1.0.0"},
+		"io.modelcontextprotocol/clientCapabilities": map[string]any{},
+	}
+}
+
+func confBody(t *testing.T, id any, method string, params map[string]any) []byte {
+	t.Helper()
+	msg := map[string]any{"jsonrpc": "2.0", "method": method, "params": params}
+	if id != nil {
+		msg["id"] = id
+	}
+	data, err := json.Marshal(msg)
+	if err != nil {
+		t.Fatalf("marshal probe body: %v", err)
+	}
+	return data
+}
+
+func confParams(meta map[string]any, extra map[string]any) map[string]any {
+	params := map[string]any{}
+	if meta != nil {
+		params["_meta"] = meta
+	}
+	for k, v := range extra {
+		params[k] = v
+	}
+	return params
+}
+
+type confResponse struct {
+	status int
+	header http.Header
+	raw    []byte
+	// messages holds one decoded JSON-RPC message per data: event / JSON body.
+	messages []map[string]any
+}
+
+func (r confResponse) first(t *testing.T) map[string]any {
+	t.Helper()
+	if len(r.messages) == 0 {
+		t.Fatalf("no JSON-RPC message in response (status %d, body %q)", r.status, r.raw)
+	}
+	return r.messages[0]
+}
+
+func (r confResponse) result(t *testing.T) map[string]any {
+	t.Helper()
+	msg := r.first(t)
+	if err, ok := msg["error"]; ok {
+		t.Fatalf("unexpected JSON-RPC error: %v (body %q)", err, r.raw)
+	}
+	res, ok := msg["result"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing result object (body %q)", r.raw)
+	}
+	return res
+}
+
+func (r confResponse) rpcError(t *testing.T) map[string]any {
+	t.Helper()
+	msg := r.first(t)
+	err, ok := msg["error"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected JSON-RPC error, got %q", r.raw)
+	}
+	return err
+}
+
+// doRaw posts a hand-built JSON-RPC body to /mcp with the given headers
+// (Authorization is always set from confToken unless overridden).
+func doRaw(t *testing.T, ts *httptest.Server, body []byte, headers map[string]string) confResponse {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/mcp", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("build probe request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("Authorization", "Bearer "+confToken)
+	for k, v := range headers {
+		if v == "" {
+			req.Header.Del(k)
+		} else {
+			req.Header.Set(k, v)
+		}
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("probe POST: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read probe response: %v", err)
+	}
+	out := confResponse{status: resp.StatusCode, header: resp.Header, raw: raw}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if after, ok := strings.CutPrefix(line, "data: "); ok {
+			var m map[string]any
+			if err := json.Unmarshal([]byte(after), &m); err == nil {
+				out.messages = append(out.messages, m)
+			}
+		}
+	}
+	if len(out.messages) == 0 && len(raw) > 0 {
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err == nil {
+			out.messages = []map[string]any{m}
+		}
+	}
+	return out
+}
+
+func modernHeaders(method, name string) map[string]string {
+	h := map[string]string{
+		"MCP-Protocol-Version": confVersion,
+		"Mcp-Method":           method,
+	}
+	if name != "" {
+		h["Mcp-Name"] = name
+	}
+	return h
+}
+
+func checkErrf(format string, args ...any) error { return fmt.Errorf(format, args...) }
+
+func requireStatus(r confResponse, want int) error {
+	if r.status != want {
+		return checkErrf("HTTP status = %d, want %d (body %q)", r.status, want, r.raw)
+	}
+	return nil
+}
+
+func requireResultType(res map[string]any) error {
+	if got, _ := res["resultType"].(string); got != "complete" {
+		return checkErrf("resultType = %q, want %q", got, "complete")
+	}
+	return nil
+}
+
+func requireServerInfoMeta(res map[string]any) error {
+	meta, _ := res["_meta"].(map[string]any)
+	info, _ := meta["io.modelcontextprotocol/serverInfo"].(map[string]any)
+	if name, _ := info["name"].(string); name != ServerName {
+		return checkErrf("_meta.serverInfo.name = %q, want %q", name, ServerName)
+	}
+	return nil
+}
+
+func requireCacheHints(res map[string]any) error {
+	if got, _ := res["ttlMs"].(float64); got != 300000 {
+		return checkErrf("ttlMs = %v, want 300000", res["ttlMs"])
+	}
+	if got, _ := res["cacheScope"].(string); got != "public" {
+		return checkErrf("cacheScope = %q, want public", got)
+	}
+	return nil
+}
+
+func TestConformanceModernProtocol(t *testing.T) {
+	ts, _ := setupTestServer(t, nil)
+
+	meta := confMeta(confVersion)
+	discoverBody := confBody(t, 1, "server/discover", confParams(meta, nil))
+	listToolsBody := confBody(t, 2, "tools/list", confParams(meta, nil))
+
+	checks := []struct {
+		name string
+		run  func() error
+	}{
+		{"discover/valid", func() error {
+			r := doRaw(t, ts, discoverBody, modernHeaders("server/discover", ""))
+			if err := requireStatus(r, http.StatusOK); err != nil {
+				return err
+			}
+			res := r.result(t)
+			if err := requireResultType(res); err != nil {
+				return err
+			}
+			if err := requireServerInfoMeta(res); err != nil {
+				return err
+			}
+			versions, _ := res["supportedVersions"].([]any)
+			found := false
+			for _, v := range versions {
+				if v == confVersion {
+					found = true
+				}
+			}
+			if !found {
+				return checkErrf("supportedVersions %v missing %s", versions, confVersion)
+			}
+			return nil
+		}},
+		{"discover/server-options", func() error {
+			r := doRaw(t, ts, discoverBody, modernHeaders("server/discover", ""))
+			if err := requireStatus(r, http.StatusOK); err != nil {
+				return err
+			}
+			res := r.result(t)
+			if err := requireCacheHints(res); err != nil {
+				return err
+			}
+			if got, _ := res["instructions"].(string); got == "" {
+				return checkErrf("instructions missing or empty")
+			}
+			caps, _ := res["capabilities"].(map[string]any)
+			if _, ok := caps["logging"]; ok {
+				return checkErrf("capabilities advertises deprecated logging: %v", caps["logging"])
+			}
+			tools, _ := caps["tools"].(map[string]any)
+			if got, _ := tools["listChanged"].(bool); got {
+				return checkErrf("capabilities.tools.listChanged = true, want false")
+			}
+			if _, ok := caps["resources"]; ok {
+				return checkErrf("capabilities advertises out-of-scope resources")
+			}
+			if _, ok := caps["prompts"]; ok {
+				return checkErrf("capabilities advertises out-of-scope prompts")
+			}
+			return nil
+		}},
+		{"meta/missing-protocol-version", func() error {
+			m := confMeta(confVersion)
+			delete(m, "io.modelcontextprotocol/protocolVersion")
+			r := doRaw(t, ts, confBody(t, 3, "server/discover", confParams(m, nil)), modernHeaders("server/discover", ""))
+			if err := requireStatus(r, http.StatusBadRequest); err != nil {
+				return err
+			}
+			if code, _ := r.rpcError(t)["code"].(float64); code != -32602 {
+				return checkErrf("error code = %v, want -32602", r.rpcError(t)["code"])
+			}
+			return nil
+		}},
+		{"meta/missing-client-capabilities", func() error {
+			m := confMeta(confVersion)
+			delete(m, "io.modelcontextprotocol/clientCapabilities")
+			r := doRaw(t, ts, confBody(t, 4, "server/discover", confParams(m, nil)), modernHeaders("server/discover", ""))
+			if err := requireStatus(r, http.StatusBadRequest); err != nil {
+				return err
+			}
+			if code, _ := r.rpcError(t)["code"].(float64); code != -32602 {
+				return checkErrf("error code = %v, want -32602", r.rpcError(t)["code"])
+			}
+			return nil
+		}},
+		{"meta/unsupported-version", func() error {
+			r := doRaw(t, ts, confBody(t, 5, "server/discover", confParams(confMeta("2099-01-01"), nil)),
+				map[string]string{"MCP-Protocol-Version": "2099-01-01", "Mcp-Method": "server/discover"})
+			if err := requireStatus(r, http.StatusBadRequest); err != nil {
+				return err
+			}
+			errObj := r.rpcError(t)
+			if code, _ := errObj["code"].(float64); code != -32022 {
+				return checkErrf("error code = %v, want -32022", errObj["code"])
+			}
+			data, _ := errObj["data"].(map[string]any)
+			supported, _ := data["supported"].([]any)
+			if len(supported) == 0 {
+				return checkErrf("unsupported-version error carries no supported list: %v", errObj)
+			}
+			return nil
+		}},
+		{"headers/method-mismatch", func() error {
+			r := doRaw(t, ts, discoverBody, map[string]string{
+				"MCP-Protocol-Version": confVersion,
+				"Mcp-Method":           "tools/list",
+			})
+			if err := requireStatus(r, http.StatusBadRequest); err != nil {
+				return err
+			}
+			if code, _ := r.rpcError(t)["code"].(float64); code != -32020 {
+				return checkErrf("error code = %v, want -32020", r.rpcError(t)["code"])
+			}
+			return nil
+		}},
+		{"headers/name-mismatch", func() error {
+			call := confBody(t, 6, "tools/call", confParams(meta, map[string]any{
+				"name":      "mail_list_mailboxes",
+				"arguments": map[string]any{},
+			}))
+			r := doRaw(t, ts, call, modernHeaders("tools/call", "mail_search_messages"))
+			if err := requireStatus(r, http.StatusBadRequest); err != nil {
+				return err
+			}
+			if code, _ := r.rpcError(t)["code"].(float64); code != -32020 {
+				return checkErrf("error code = %v, want -32020", r.rpcError(t)["code"])
+			}
+			return nil
+		}},
+		{"method/unknown", func() error {
+			r := doRaw(t, ts, confBody(t, 7, "no/such-method", confParams(meta, nil)), modernHeaders("no/such-method", ""))
+			if err := requireStatus(r, http.StatusNotFound); err != nil {
+				return err
+			}
+			if code, _ := r.rpcError(t)["code"].(float64); code != -32601 {
+				return checkErrf("error code = %v, want -32601", r.rpcError(t)["code"])
+			}
+			return nil
+		}},
+		{"transport/get-405", func() error {
+			req, err := http.NewRequest(http.MethodGet, ts.URL+"/mcp", nil)
+			if err != nil {
+				t.Fatalf("build GET: %v", err)
+			}
+			req.Header.Set("Authorization", "Bearer "+confToken)
+			req.Header.Set("Accept", "application/json, text/event-stream")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("GET /mcp: %v", err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			_, _ = io.Copy(io.Discard, resp.Body)
+			if resp.StatusCode != http.StatusMethodNotAllowed {
+				return checkErrf("GET /mcp status = %d, want 405", resp.StatusCode)
+			}
+			if resp.Header.Get("Allow") != "POST" {
+				return checkErrf("GET /mcp Allow = %q, want POST", resp.Header.Get("Allow"))
+			}
+			return nil
+		}},
+		{"transport/notification-202", func() error {
+			body := confBody(t, nil, "notifications/cancelled", map[string]any{
+				"requestId": 99, "reason": "conformance probe",
+			})
+			r := doRaw(t, ts, body, modernHeaders("notifications/cancelled", ""))
+			if err := requireStatus(r, http.StatusAccepted); err != nil {
+				return err
+			}
+			if len(r.raw) != 0 {
+				return checkErrf("notification response body = %q, want empty", r.raw)
+			}
+			return nil
+		}},
+		{"tools/list/cache-hints", func() error {
+			r := doRaw(t, ts, listToolsBody, modernHeaders("tools/list", ""))
+			if err := requireStatus(r, http.StatusOK); err != nil {
+				return err
+			}
+			res := r.result(t)
+			if err := requireResultType(res); err != nil {
+				return err
+			}
+			return requireCacheHints(res)
+		}},
+		{"tools/list/annotations", func() error {
+			r := doRaw(t, ts, listToolsBody, modernHeaders("tools/list", ""))
+			if err := requireStatus(r, http.StatusOK); err != nil {
+				return err
+			}
+			tools, _ := r.result(t)["tools"].([]any)
+			if len(tools) != 26 {
+				return checkErrf("tools/list returned %d tools, want 26", len(tools))
+			}
+			var missing []string
+			for _, tv := range tools {
+				tool, _ := tv.(map[string]any)
+				if _, ok := tool["annotations"]; !ok {
+					missing = append(missing, fmt.Sprint(tool["name"]))
+				}
+			}
+			if len(missing) > 0 {
+				return checkErrf("tools missing annotations: %s", strings.Join(missing, ", "))
+			}
+			return nil
+		}},
+		{"tools/list/output-schemas", func() error {
+			r := doRaw(t, ts, listToolsBody, modernHeaders("tools/list", ""))
+			if err := requireStatus(r, http.StatusOK); err != nil {
+				return err
+			}
+			tools, _ := r.result(t)["tools"].([]any)
+			var missing []string
+			for _, tv := range tools {
+				tool, _ := tv.(map[string]any)
+				if _, ok := tool["outputSchema"]; !ok {
+					missing = append(missing, fmt.Sprint(tool["name"]))
+				}
+			}
+			if len(missing) > 0 {
+				return checkErrf("tools missing outputSchema: %s", strings.Join(missing, ", "))
+			}
+			return nil
+		}},
+		{"tools/call/error-is-isError", func() error {
+			call := confBody(t, 8, "tools/call", confParams(meta, map[string]any{
+				"name":      "mail_get_message",
+				"arguments": map[string]any{"mailbox": "INBOX", "uid": 424242},
+			}))
+			r := doRaw(t, ts, call, modernHeaders("tools/call", "mail_get_message"))
+			if err := requireStatus(r, http.StatusOK); err != nil {
+				return err
+			}
+			res := r.result(t)
+			if isErr, _ := res["isError"].(bool); !isErr {
+				return checkErrf("expected isError:true result, got %q", r.raw)
+			}
+			if _, ok := res["structuredContent"]; ok {
+				return checkErrf("error result must not carry structuredContent")
+			}
+			return nil
+		}},
+		{"tools/call/structured-output", func() error {
+			call := confBody(t, 9, "tools/call", confParams(meta, map[string]any{
+				"name":      "mail_list_mailboxes",
+				"arguments": map[string]any{"include_counts": false},
+			}))
+			r := doRaw(t, ts, call, modernHeaders("tools/call", "mail_list_mailboxes"))
+			if err := requireStatus(r, http.StatusOK); err != nil {
+				return err
+			}
+			res := r.result(t)
+			if err := requireResultType(res); err != nil {
+				return err
+			}
+			sc, ok := res["structuredContent"].(map[string]any)
+			if !ok {
+				return checkErrf("structuredContent missing or not an object: %q", r.raw)
+			}
+			if _, ok := sc["mailboxes"]; !ok {
+				return checkErrf("structuredContent missing mailboxes: %v", sc)
+			}
+			// TextContent mirror must carry the same JSON.
+			content, _ := res["content"].([]any)
+			if len(content) == 0 {
+				return checkErrf("expected TextContent mirror alongside structuredContent")
+			}
+			text, _ := content[0].(map[string]any)["text"].(string)
+			var mirrored map[string]any
+			if err := json.Unmarshal([]byte(text), &mirrored); err != nil {
+				return checkErrf("TextContent mirror is not JSON: %v", err)
+			}
+			if _, ok := mirrored["mailboxes"]; !ok {
+				return checkErrf("TextContent mirror missing mailboxes: %s", text)
+			}
+			return nil
+		}},
+		{"origin/invalid", func() error {
+			r := doRaw(t, ts, listToolsBody, map[string]string{
+				"MCP-Protocol-Version": confVersion,
+				"Mcp-Method":           "tools/list",
+				"Origin":               "https://evil.example",
+			})
+			if err := requireStatus(r, http.StatusForbidden); err != nil {
+				return err
+			}
+			return nil
+		}},
+		{"auth/missing-token", func() error {
+			r := doRaw(t, ts, listToolsBody, map[string]string{
+				"MCP-Protocol-Version": confVersion,
+				"Mcp-Method":           "tools/list",
+				"Authorization":        "",
+			})
+			if err := requireStatus(r, http.StatusUnauthorized); err != nil {
+				return err
+			}
+			if got := r.header.Get("WWW-Authenticate"); got != "Bearer" {
+				return checkErrf("WWW-Authenticate = %q, want Bearer", got)
+			}
+			return nil
+		}},
+	}
+
+	for _, c := range checks {
+		t.Run(c.name, func(t *testing.T) {
+			err := c.run()
+			fixing, expected := expectedFail[c.name]
+			switch {
+			case err != nil && expected:
+				t.Logf("EXPECTED-FAIL %s (fixed by %s): %v", c.name, fixing, err)
+			case err != nil:
+				t.Fatalf("FAIL %s: %v", c.name, err)
+			case expected:
+				t.Fatalf("PASS %s but still marked expected-fail for %s: remove the marker", c.name, fixing)
+			default:
+				t.Logf("PASS %s", c.name)
+			}
+		})
+	}
+}
+
+// TestConformancePerfBaseline records the median for server/discover and
+// tools/list (20 iterations each). The harness itself must not move it;
+// later PRs compare against the numbers recorded in the #21 PR description.
+func TestConformancePerfBaseline(t *testing.T) {
+	ts, _ := setupTestServer(t, nil)
+	meta := confMeta(confVersion)
+	probe := func(t *testing.T, id any, method string) {
+		t.Helper()
+		var durations []time.Duration
+		for range 20 {
+			start := time.Now()
+			r := doRaw(t, ts, confBody(t, id, method, confParams(meta, nil)), modernHeaders(method, ""))
+			if r.status != http.StatusOK {
+				t.Fatalf("%s probe status = %d, want 200", method, r.status)
+			}
+			durations = append(durations, time.Since(start))
+		}
+		slices.Sort(durations)
+		t.Logf("perf %s median=%v min=%v max=%v (n=20)", method, durations[len(durations)/2], durations[0], durations[len(durations)-1])
+	}
+	probe(t, 1, "server/discover")
+	probe(t, 2, "tools/list")
+}
